@@ -1,6 +1,6 @@
 # OpenVPN + FreeRADIUS with per-group subnets
 
-A single OpenVPN instance listens on one UDP port, over IPv4 and IPv6. Users log in with a username and password that FreeRADIUS checks. The RADIUS reply decides two things:
+A single OpenVPN instance listens on one UDP port, over IPv4 and IPv6. Users log in with a username and password that FreeRADIUS checks against MySQL. Each user belongs to one group, and the group's RADIUS reply decides two things:
 - **`Framed-Pool`**: which subnet the user lands in (an IPv4 subnet, plus an IPv6 one if the pool has it);
 - **`Framed-Route` / `Framed-IPv6-Route`**: which routes their client installs.
 
@@ -8,11 +8,11 @@ VPN traffic is **routed without NAT** to an upstream firewall (e.g. OPNsense), w
 
 ```
 client ──UDP 1194 (IPv4 or IPv6)──> openvpn container (tun0 10.8.0.1/16, 2001:db8:8::1/64)
-                       auth.py       ── Access-Request ──> freeradius
+                       auth.py       ── Access-Request ──> freeradius ──> MySQL (user → group → pool, routes)
                                      <─ Accept + Framed-Pool="staff", Framed-Route="10.255.255.1/32"
                        connect.py    -> IPv4 + IPv6 from pool "staff" (10.8.1.0/24, 2001:db8:8:1::/64),
                                         push routes, Accounting-Start
-                       disconnect.py -> release IPs + Accounting-Stop
+                       disconnect.py -> release IPs + Accounting-Stop (stored in MySQL radacct)
 
 client traffic ─> tun0 ─> container (client isolation only) ─> Docker host ─> upstream firewall (OPNsense)
                                                                 (routes: host/vpn-routes.sh)
@@ -33,15 +33,16 @@ client traffic ─> tun0 ─> container (client isolation only) ─> Docker host
 
 | Path | Purpose |
 |---|---|
-| `docker-compose.yml` | `openvpn` + `freeradius` on a private dual-stack network (172.30.0.0/24, fd00:172:30::/64) |
+| `docker-compose.yml` | `openvpn`, `freeradius` and `mysql` on a private dual-stack network (172.30.0.0/24, fd00:172:30::/64) |
 | `openvpn/server.conf` | OpenVPN 2.6 server config |
 | `openvpn/pools.json` | Subnets and per-pool client settings (routes, DNS, redirect-gateway) |
 | `openvpn/scripts/` | Hook scripts (`auth.py`, `connect.py`, `disconnect.py`), `vpnlib.py`, `nft-gen.py`, `radtest.py` |
 | `openvpn/tools/` | `init-pki.sh`, `make-profile.sh` |
-| `freeradius/` | `clients.conf` and sample users (`authorize`) |
+| `freeradius/` | `clients.conf` and the `sql` module config (users, groups and accounting in MySQL) |
+| `mysql/init/` | Database schema, grants and optional sample data, loaded on the bundled database's first start |
 | `host/` | `vpn-routes.sh` and its systemd unit: host routing for the VPN subnets |
 | `tests/e2e.sh` | End-to-end test against a running stack |
-| `data/pki/` | Generated CA, server cert and keys (git-ignored) |
+| `data/pki/`, `data/mysql/` | Generated CA, server cert and keys, and the bundled database (git-ignored) |
 | `examples/client.sample.conf` | Annotated client config, with each option explained |
 
 ## Host requirements
@@ -81,10 +82,11 @@ VPN clients keep their `10.8.x.x` and `2001:db8:8:…` addresses all the way to 
 ## First start
 
 ```sh
-cp .env.example .env               # set RADIUS_SECRET (openssl rand -hex 32), VPN_PUBLIC_HOST (and VPN_PUBLIC_HOST6)
+cp .env.example .env               # set RADIUS_SECRET, SQL_PASSWORD, SQL_ROOT_PASSWORD (openssl rand -hex 32),
+                                   # VPN_PUBLIC_HOST (and VPN_PUBLIC_HOST6); SQL_SAMPLE_DATA=true for testing
 docker compose build
 docker compose run --rm --no-deps --entrypoint init-pki.sh openvpn   # once, before "up"
-docker compose up -d
+docker compose up -d               # the first start of mysql loads mysql/init/ (watch: docker compose logs mysql)
 docker compose logs -f openvpn
 docker compose exec -T openvpn make-profile.sh > client.ovpn
 ```
@@ -126,38 +128,98 @@ There's no per-pool firewall here: the upstream firewall filters by pool subnet.
 
 Validate the file before restarting, with `docker compose exec openvpn python3 /etc/openvpn/scripts/vpnlib.py check`. The file is bind-mounted, so the running container already sees your edit. If the file is invalid, the restart fails and the container keeps restarting.
 
-## Managing users (RADIUS)
+## Managing users and groups (MySQL)
 
-The VPN only needs one thing from RADIUS: an Access-Accept that carries `Framed-Pool = "<pool name>"`. Three optional attributes are also used:
-- **`Framed-Route`:** a route pushed to the client. Send one attribute per route, in the RFC 2865 form `"<prefix>/<len> [<gateway> <metric>]"`, e.g. `"10.255.255.1/32"`. Only the prefix is used, since the route always points into the tunnel. Routes that can't be parsed, a default route (`0.0.0.0/0`; use the pool's `redirect_gateway` instead), or routes overlapping the VPN subnet are skipped and logged. The login still succeeds.
-- **`Framed-IPv6-Route`:** the same for IPv6 (RFC 3162), e.g. `"2001:db8:ffff::1/128"`. It is skipped, and logged, for users in a pool without `cidr6`.
-- **`Session-Timeout`:** maximum session length in seconds.
-- **`Class`:** echoed back in accounting.
+FreeRADIUS reads users and groups from MySQL with its standard schema, through [freeradius/sql](freeradius/sql). Every user is in exactly **one group**. The group supplies the pool and the routes:
 
-Changes take effect at the user's next login.
+| Table | Rows | Meaning |
+|---|---|---|
+| `radcheck` | `alice`, `Crypt-Password`, `:=`, `$6$…` | the user's password |
+| `radusergroup` | `alice`, `staff` | the user's group (one per user, enforced by a unique key) |
+| `radgroupreply` | `staff`, `Framed-Pool`, `:=`, `staff` | the group's pool: a pool name from `pools.json` |
+| `radgroupreply` | `staff`, `Framed-Route`, `+=`, `10.255.255.1/32` | one row per IPv4 route |
+| `radgroupreply` | `staff`, `Framed-IPv6-Route`, `+=`, `2001:db8:ffff::1/128` | one row per IPv6 route |
+| `radgroupreply` | `contractors`, `Session-Timeout`, `:=`, `28800` | optional: maximum session length in seconds |
+| `radgroupreply` | `admins`, `Class`, `:=`, `admins` | optional: echoed back in accounting |
 
-**Bundled FreeRADIUS (testing):** edit [freeradius/authorize](freeradius/authorize), then run `docker compose restart freeradius`. Use `Framed-Route +=` to give a user several routes.
+How the attributes are used:
+- **`Framed-Route`:** RFC 2865 form, `"<prefix>/<len> [<gateway> <metric>]"`. Only the prefix is used, since the route always points into the tunnel.
+- **Bad routes are skipped, not fatal.** Routes that can't be parsed, a default route (`0.0.0.0/0`; use the pool's `redirect_gateway` instead), or routes overlapping the VPN subnet are skipped and logged. The login still succeeds.
+- **`Framed-IPv6-Route`** works the same (RFC 3162). It is skipped, and logged, for groups whose pool has no `cidr6`.
+- **A user without a group gets no pool** and is refused at connect, unless `default_pool` is set.
+- **Routes only install paths.** Whether the user may actually reach a network is decided by the upstream firewall.
 
-**Production:** move users to SQL or LDAP and set `Framed-Pool` and `Framed-Route` per group. With SQL, those are rows in `radgroupreply`:
+**Changes take effect at the user's next login.** No restart is needed. Connected users keep their pool and routes until they reconnect.
 
-```sql
-INSERT INTO radgroupreply (groupname, attribute, op, value) VALUES ('staff', 'Framed-Pool', ':=', 'staff');
-INSERT INTO radgroupreply (groupname, attribute, op, value) VALUES ('staff', 'Framed-Route', '+=', '10.255.255.1/32');
-INSERT INTO radgroupreply (groupname, attribute, op, value) VALUES ('staff', 'Framed-IPv6-Route', '+=', '2001:db8:ffff::1/128');
-INSERT INTO radusergroup (username, groupname, priority) VALUES ('alice', 'staff', 1);
+### Recipes
+
+Open a MySQL shell as root:
+
+```sh
+docker compose exec mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" radius'
 ```
 
-A route only installs the path to a network. Whether the user may actually reach it is decided by the upstream firewall.
+```sql
+-- Overview: one row per user with group, pool, routes and timeout (NULL pool = refused)
+SELECT * FROM vpn_users;
 
-**External RADIUS server:**
+-- New group for an existing pool, with two routes
+INSERT INTO radgroupreply (groupname, attribute, op, value) VALUES
+  ('support', 'Framed-Pool',       ':=', 'contractors'),
+  ('support', 'Framed-Route',      '+=', '10.20.0.0/16'),
+  ('support', 'Framed-IPv6-Route', '+=', '2001:db8:20::/48');
+
+-- New user in that group (hash generated as shown below)
+INSERT INTO radcheck (username, attribute, op, value) VALUES ('erin', 'Crypt-Password', ':=', '$6$...');
+INSERT INTO radusergroup (username, groupname) VALUES ('erin', 'support');
+
+-- Move a user to another group
+UPDATE radusergroup SET groupname = 'staff' WHERE username = 'erin';
+
+-- Add or remove a route for a whole group
+INSERT INTO radgroupreply (groupname, attribute, op, value) VALUES ('staff', 'Framed-Route', '+=', '192.0.2.0/24');
+DELETE FROM radgroupreply WHERE groupname = 'staff' AND attribute = 'Framed-Route' AND value = '192.0.2.0/24';
+
+-- Change a password, or disable / delete a user
+UPDATE radcheck SET value = '$6$...' WHERE username = 'erin' AND attribute = 'Crypt-Password';
+INSERT INTO radcheck (username, attribute, op, value) VALUES ('erin', 'Auth-Type', ':=', 'Reject');
+DELETE FROM radcheck WHERE username = 'erin'; DELETE FROM radusergroup WHERE username = 'erin';
+```
+
+Store passwords as SHA-512 crypt hashes (`Crypt-Password`), not `Cleartext-Password`, which only the sample users use. To generate a hash, run this and enter the password at the prompt:
+
+```sh
+docker compose exec openvpn openssl passwd -6
+```
+
+A new pool still needs to be defined in `pools.json` first (see above). A group whose `Framed-Pool` doesn't match a pool is refused at connect, and the refusal is logged.
+
+### Database
+
+- **Bundled database (default, `COMPOSE_PROFILES=mysql`).** The `mysql` service is MySQL 8.4 on the private network, with no published port. Its data is in `data/mysql/`.
+  - On its first start (empty `data/mysql/`), it runs [mysql/init/](mysql/init/):
+    - the FreeRADIUS schema;
+    - [02-vpn.sql](mysql/init/02-vpn.sql): the one-group-per-user key, the `vpn_users` view, and a trigger that keeps passwords out of the `radpostauth` login log;
+    - grants that limit FreeRADIUS' database user to reading users and groups and writing accounting;
+    - the sample users, if `SQL_SAMPLE_DATA=true`.
+  - These scripts never run again. Later schema changes must be applied by hand.
+- **External MySQL / MariaDB:**
+  1. Comment out `COMPOSE_PROFILES` and set `SQL_HOST`, `SQL_PORT`, `SQL_DATABASE`, `SQL_USER` and `SQL_PASSWORD` in `.env`.
+  2. On the server, create the database and user, load `01-schema.sql` and `02-vpn.sql`, and grant what [03-grants.sh](mysql/init/03-grants.sh) grants: `SELECT` on `radcheck`, `radreply`, `radgroupcheck`, `radgroupreply`, `radusergroup` and `nas`; `SELECT, INSERT, UPDATE` on `radacct`; `INSERT` on `radpostauth`.
+  3. If the database is reached over an untrusted network, enable the `tls` block in [freeradius/sql](freeradius/sql).
+- **If the database is unreachable, logins are rejected.** Connected users stay connected until their next re-authentication, which happens hourly.
+- **Accounting goes to `radacct`.** Each session's start, stop, duration, bytes, and IPv4 and IPv6 addresses are recorded there. Logins, both accepted and rejected, are recorded in `radpostauth`.
+
+**External RADIUS server instead of the bundled FreeRADIUS:**
 1. Set `RADIUS_SERVER=<host>` in `.env`.
-2. Remove the `freeradius` service and the `depends_on` entry that points to it.
+2. Remove the `freeradius` and `mysql` services and the `depends_on` entry that points to `freeradius`.
 3. Register the Docker host's IP as a client on that server with the same `RADIUS_SECRET`. If the server is reached over IPv6, register the host's IPv6 address too.
+4. That server must return `Framed-Pool` (and optionally the route attributes) as described above.
 
 ## Operations
 
 ```sh
-docker compose exec openvpn radtest.py alice alice-password       # RADIUS round-trip and the pool it would assign
+docker compose exec openvpn radtest.py alice alice-password       # RADIUS round-trip: the group's pool and routes
 docker compose exec openvpn python3 /etc/openvpn/scripts/vpnlib.py leases   # current IP leases
 docker compose exec openvpn cat /run/openvpn/status.log            # connected clients
 docker compose exec openvpn nft list table inet vpn               # client isolation rules
@@ -169,7 +231,7 @@ To get FreeRADIUS debug output, set `RADIUS_DEBUG=true` in `.env` and run `docke
 
 ## Testing end to end
 
-With the stack running and the sample users and pools in place, run this on the Docker host from the project directory:
+With the stack running on the bundled database, loaded with the sample data (`SQL_SAMPLE_DATA=true` on its first start), and the sample pools in place, run this on the Docker host from the project directory:
 
 ```sh
 sh tests/e2e.sh
@@ -177,7 +239,11 @@ sh tests/e2e.sh
 
 The script starts throw-away OpenVPN client containers as `alice`, `bob`, `carol` and `dave`, on a temporary dual-stack Docker network. They connect through the host's published port, just like real clients. The script then checks:
 
-- **RADIUS:** accept with the right pool, and reject on a wrong password.
+- **RADIUS and MySQL:**
+  - `vpn_users` shows the expected group and pool;
+  - alice is accepted with her group's pool and route, and a wrong password is rejected;
+  - `radpostauth` holds no passwords;
+  - FreeRADIUS' database user can't modify users.
 - **Addresses:**
   - alice gets `10.8.1.x` and `2001:db8:8:1:…` (staff);
   - bob gets `10.8.2.x` and `2001:db8:8:2:…` (contractors);
@@ -189,20 +255,21 @@ The script starts throw-away OpenVPN client containers as `alice`, `bob`, `carol
   - bob, who is split-tunnel, gets the `Framed-Route` to `10.255.255.1` and the `Framed-IPv6-Route` to `2001:db8:ffff::1`.
   - The clients can ping those addresses, if they exist on the host.
   - tcpdump on the host shows bob's real IPv4 and IPv6 addresses, proving there's no NAT.
-- **Disconnect:** bob's lease is released at once, and FreeRADIUS records Accounting-Stop for his session.
+- **Disconnect and accounting:** bob's lease is released at once, and his session is closed in `radacct` with both addresses. His group's `Session-Timeout` was applied.
 - **IPv6 transport:** bob reconnects to the host's global IPv6 address and gets both addresses again.
 
 It prints PASS, FAIL or SKIP for each check, exits non-zero if any check fails, and removes its containers and network afterwards. These environment variables change its defaults:
 - `E2E_REMOTE=<ip>` / `E2E_REMOTE6=<ip6>`: connect to addresses other than the host's primary IPv4 / global IPv6 address.
 - `E2E_ROUTE_TARGET=<ip>` / `E2E_ROUTE_TARGET6=<ip6>`: test different route targets.
 
-FreeRADIUS writes accounting records, including `Framed-IP-Address` and `Framed-IPv6-Address`, to `/var/log/freeradius/radacct/172.30.0.10/` in the freeradius container. A client that disappears without saying goodbye (crash, network loss) is released after the server's ping timeout, about 2 minutes.
+A client that disappears without saying goodbye (crash, network loss) is released after the server's ping timeout, about 2 minutes.
 
 ## Notes and limitations
 
 - **Authentication is synchronous.** OpenVPN waits for the RADIUS round-trip, which takes at most `RADIUS_TIMEOUT` × (`RADIUS_RETRIES` + 1), so 9 s by default. This is fine for hundreds of users. For high login rates, switch to deferred auth (`auth_control_file`).
 - **RADIUS re-checks the password on every TLS renegotiation** (hourly). A user who is disabled in RADIUS is therefore dropped within an hour. Session lengths are enforced through `Session-Timeout`.
 - **Only one session per user by default.** A second login kicks the first. Uncomment `duplicate-cn` in `server.conf` to allow several devices per user.
+- **One group per user.** Users who need a different mix of routes need their own group.
 - **Restarting the container clears leases,** because every client re-authenticates anyway. Accounting-Stop is not sent for sessions that end that way.
 - **Docker restarts briefly break routing.** While the Docker daemon restarts (e.g. during an update), the host routes are removed and re-added along with it, so VPN traffic pauses for a few seconds. Sessions stay up if `live-restore` is enabled.
 - **Every user gets an IPv4 address.** IPv6 is added per pool; IPv6-only pools aren't supported.

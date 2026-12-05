@@ -55,6 +55,13 @@ services:
     environment:
       RADIUS_SECRET: ${RADIUS_SECRET:?set RADIUS_SECRET in .env}
       RADIUS_DEBUG: ${RADIUS_DEBUG:-false}
+      # Users, groups and accounting (freeradius/sql). Defaults point at the
+      # bundled mysql service; set SQL_HOST etc. for an external server.
+      SQL_HOST: ${SQL_HOST:-mysql}
+      SQL_PORT: ${SQL_PORT:-3306}
+      SQL_DATABASE: ${SQL_DATABASE:-radius}
+      SQL_USER: ${SQL_USER:-radius}
+      SQL_PASSWORD: ${SQL_PASSWORD:?set SQL_PASSWORD in .env}
     # FreeRADIUS reads these as user "freerad": the host files must be
     # world-readable (mode 644).
     volumes:
@@ -65,8 +72,8 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ./freeradius/authorize
-        target: /etc/freeradius/mods-config/files/authorize
+        source: ./freeradius/sql
+        target: /etc/freeradius/mods-enabled/sql
         read_only: true
         bind:
           create_host_path: false
@@ -74,7 +81,49 @@ services:
       vpnnet:
         ipv4_address: 172.30.0.20
         ipv6_address: fd00:172:30::20
+    # Only when the bundled database is enabled (COMPOSE_PROFILES=mysql).
+    depends_on:
+      mysql:
+        condition: service_healthy
+        required: false
     # No published ports: only reachable from the compose network.
+
+  # Bundled database for users, groups and accounting. Enabled by
+  # COMPOSE_PROFILES=mysql in .env; leave the profile out to use an external
+  # server (SQL_HOST). mysql/init/ runs once, on an empty data/mysql.
+  mysql:
+    image: mysql:8.4
+    profiles: ["mysql"]
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${SQL_DATABASE:-radius}
+      MYSQL_USER: ${SQL_USER:-radius}
+      MYSQL_PASSWORD: ${SQL_PASSWORD:?set SQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${SQL_ROOT_PASSWORD:?set SQL_ROOT_PASSWORD in .env}
+      SQL_SAMPLE_DATA: ${SQL_SAMPLE_DATA:-false}
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+      - type: bind
+        source: ./mysql/init
+        target: /docker-entrypoint-initdb.d
+        read_only: true
+        bind:
+          create_host_path: false
+    # Healthy once the real server answers on TCP (the temporary server that
+    # runs mysql/init/ during the first start listens on the socket only).
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    networks:
+      vpnnet:
+        ipv4_address: 172.30.0.30
+        ipv6_address: fd00:172:30::30
+    # No published ports: only FreeRADIUS (and admins via "docker compose
+    # exec mysql mysql ...") reach it. VPN clients are blocked from the whole
+    # Docker network by the openvpn container's firewall.
 
 networks:
   vpnnet:

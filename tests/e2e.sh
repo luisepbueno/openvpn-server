@@ -1,6 +1,9 @@
 #!/bin/sh
 # End-to-end test of a running stack, using the sample users and pools
-# (freeradius/authorize, openvpn/pools.json as shipped).
+# (users and groups in the bundled MySQL, openvpn/pools.json as shipped).
+#
+# Needs the bundled database (COMPOSE_PROFILES=mysql) loaded with the sample
+# data (SQL_SAMPLE_DATA=true on its first start).
 #
 # Run on the Docker host, from the project directory, as a user that can run
 # docker compose there (root on a hardened host):
@@ -68,6 +71,25 @@ wait_for() {
     return 1
 }
 
+# sql <query>: run a query on the bundled database as FreeRADIUS' restricted
+# user; sql_root as root. Tab-separated output without headers.
+sql() { echo "$1" | $DC exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -N -B -u"$MYSQL_USER" "$MYSQL_DATABASE" 2>&1'; }
+sql_root() { echo "$1" | $DC exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -N -B -uroot "$MYSQL_DATABASE" 2>/dev/null'; }
+
+# user_row <user> <expected>: "group<TAB>pool" of a user in the vpn_users view.
+user_row() { [ "$(sql_root "SELECT groupname, pool FROM vpn_users WHERE username = '$1'")" = "$2" ]; }
+# no_passwords_logged: radpostauth has rows, none with a password.
+no_passwords_logged() {
+    [ "$(sql_root "SELECT COUNT(*) FROM radpostauth WHERE pass <> ''")" = 0 ] &&
+    [ "$(sql_root "SELECT COUNT(*) FROM radpostauth")" -gt 0 ]
+}
+# db_user_is_read_only: FreeRADIUS' database user can't modify users.
+db_user_is_read_only() { sql "DELETE FROM radcheck WHERE username = 'e2e-nobody'" | grep -q "command denied"; }
+# acct_stopped <session id>: radacct has the session closed, with both addresses.
+acct_stopped() {
+    [ "$(sql "SELECT COUNT(*) FROM radacct WHERE acctsessionid = '$1' AND acctstoptime IS NOT NULL AND framedipaddress <> '' AND framedipv6address <> ''")" = 1 ]
+}
+
 has_lease() { lease_users | grep -qw "$1"; }
 no_lease() { ! has_lease "$1"; }
 in_pool() { vpn_ip "$1" | grep -q "^$2"; }
@@ -94,14 +116,20 @@ skip() { echo "SKIP  $1 ($2)"; }
 echo "== preconditions"
 $DC ps --status running --services 2>/dev/null | grep -qx openvpn || { echo "openvpn is not running (docker compose up -d)"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx freeradius || { echo "freeradius is not running"; exit 1; }
+$DC ps --status running --services 2>/dev/null | grep -qx mysql || { echo "the bundled mysql is not running (COMPOSE_PROFILES=mysql)"; exit 1; }
 poolval() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" openvpn/pools.json | head -n 1; }
 SUPERNET=$(poolval supernet); SUPERNET6=$(poolval supernet6); GATEWAY6=$(poolval gateway6)
 check "host return route $SUPERNET via br-vpn (host/vpn-routes.sh up)" sh -c "ip route show $SUPERNET | grep -q br-vpn"
 check "host return route $SUPERNET6 via br-vpn" sh -c "ip -6 route show $SUPERNET6 | grep -q br-vpn"
 
-echo "== RADIUS"
+echo "== RADIUS (users and groups from MySQL)"
+check "vpn_users: alice in group staff, pool staff"  user_row alice "$(printf 'staff	staff')"
+check "vpn_users: dave has no group"     user_row dave "$(printf 'NULL	NULL')"
 check "alice accepted, pool staff"       sh -c "$DC exec -T openvpn radtest.py alice alice-password | grep -q 'pool: staff'"
+check "alice gets her group's route"     sh -c "$DC exec -T openvpn radtest.py alice alice-password | grep -q '10.255.255.1/32'"
 check "wrong password rejected"          not $DC exec -T openvpn radtest.py alice wrong
+check "radpostauth logs logins without passwords"  no_passwords_logged
+check "FreeRADIUS' DB user can't modify users"     db_user_is_read_only
 
 echo "== connect test clients"
 srcaddr() { ip "-$1" route get "$2" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") print $(i+1)}'; }
@@ -147,7 +175,7 @@ check "alice -> bob blocked (IPv6)"      not ping_from alice "$B6"
 check "bob -> alice blocked (IPv6)"      not ping_from bob "$A6"
 check "alice -> RADIUS server blocked (IPv6)"  not ping_from alice fd00:172:30::20
 
-echo "== RADIUS routes (Framed-Route $ROUTE_TARGET in freeradius/authorize)"
+echo "== RADIUS routes (the groups' Framed-Route / Framed-IPv6-Route)"
 # bob is split-tunnel, so this route can only come from RADIUS.
 check "bob has a route to $ROUTE_TARGET via tun0" sh -c "docker exec $PREFIX-bob ip route get $ROUTE_TARGET | grep -q 'dev tun0'"
 check "bob has a route to $ROUTE_TARGET6 via tun0" sh -c "docker exec $PREFIX-bob ip -6 route get $ROUTE_TARGET6 | grep -q 'dev tun0'"
@@ -179,7 +207,8 @@ check "bob holds a lease"                has_lease bob
 SID=$($DC exec -T openvpn python3 -c "import sys; sys.path.insert(0, '/etc/openvpn/scripts'); import vpnlib; print(''.join(l['session_id'] for l in vpnlib.list_leases().values() if l['username'] == 'bob'))")
 docker stop -t 10 "$PREFIX-bob" >/dev/null
 check "bob's lease released on disconnect"  wait_for 15 no_lease bob
-check "Accounting-Stop for bob's session recorded" wait_for 10 sh -c "$DC exec -T freeradius sh -c 'cat /var/log/freeradius/radacct/*/detail-*' | grep -B2 'Acct-Session-Id = \"$SID\"' | grep -q 'Acct-Status-Type = Stop'"
+check "Accounting-Stop for bob's session in radacct (IPv4 + IPv6)" wait_for 10 acct_stopped "$SID"
+check "bob's group Session-Timeout (28800) applied" sh -c "$DC logs openvpn 2>&1 | grep -q 'bob/.*session-timeout 28800'"
 
 echo "== IPv6 transport"
 if [ -n "$REMOTE6" ]; then

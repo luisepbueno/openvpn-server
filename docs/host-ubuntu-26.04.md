@@ -55,8 +55,9 @@ sudo -i                                   # root shell for everything below
 install -d -o root -g root -m 750 /opt/vpn
 # copy or clone the repository into /opt/vpn, then:
 cd /opt/vpn
-chmod 644 freeradius/clients.conf freeradius/authorize openvpn/pools.json   # see note below
-(umask 077; cp .env.example .env)         # then edit RADIUS_SECRET (openssl rand -hex 32) and VPN_PUBLIC_HOST
+chmod 644 freeradius/clients.conf freeradius/sql openvpn/pools.json mysql/init/*   # see note below
+(umask 077; cp .env.example .env)         # then set RADIUS_SECRET, SQL_PASSWORD, SQL_ROOT_PASSWORD
+                                          # (openssl rand -hex 32 each) and VPN_PUBLIC_HOST
 docker compose build
 docker compose run --rm --no-deps --entrypoint init-pki.sh openvpn   # creates data/pki
 chmod 700 data/pki
@@ -88,8 +89,8 @@ If the transfer interface is configured with netplan, give it its address only, 
 **IPv6.** `vpn-routes` turns on IPv6 forwarding (also persist it, see section 8). With forwarding on, the kernel stops processing router advertisements on interfaces with `accept_ra=1`, so a SLAAC default route would expire. Ubuntu's netplan/systemd-networkd handles RAs itself and sets `accept_ra=0`, so it isn't affected. `vpn-routes` warns if an interface depends on kernel RAs: set `net.ipv6.conf.<iface>.accept_ra=2` for it. Clients reach the server over IPv6 only if the host has a global IPv6 address. Set it as `VPN_PUBLIC_HOST6` in `.env` so profiles include it.
 
 Notes:
-- **Copy every file before the first `docker compose up`.** Compose refuses to start when a mounted config file is missing. Older versions of this project instead let Docker create an empty root-owned *directory* in its place. If `freeradius/authorize` or another config path is a directory, delete it and copy the real file.
-- **FreeRADIUS reads `clients.conf` and `authorize` as its own user (`freerad`).** Files copied from Windows or with a restrictive umask can end up as `600` or `770`, and FreeRADIUS then fails with "Permission denied". Keep them at `644`. They contain sample passwords and `$ENV{}` references, but no secrets.
+- **Copy every file before the first `docker compose up`.** Compose refuses to start when a mounted config file is missing. Older versions of this project instead let Docker create an empty root-owned *directory* in its place. If `freeradius/sql` or another config path is a directory, delete it and copy the real file.
+- **FreeRADIUS reads `clients.conf` and `sql` as its own user (`freerad`), and MySQL reads `mysql/init/` as `mysql`.** Files copied from Windows or with a restrictive umask can end up as `600` or `770`, and FreeRADIUS or MySQL then fails with "Permission denied". Keep them at `644`. They contain only `$ENV{}` references, no secrets.
 - **The scripts in `openvpn/tools/` run inside the container,** through `docker compose run`/`exec`. Running them directly on the host (`./openvpn/tools/init-pki.sh`) fails, because easy-rsa isn't installed there.
 
 ## 4. Firewall (ufw)
@@ -254,6 +255,14 @@ sudo augenrules --load
 ## 10. Secrets and backups
 
 - **Back up `/opt/vpn/.env` and `/opt/vpn/data/pki/`.** If you lose them, you have to re-issue `client.ovpn` to every user. Encrypt the backups.
+- **Back up the user database** with a consistent dump rather than copying `data/mysql/` while it runs:
+
+  ```sh
+  docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --triggers radius' | gzip > radius-$(date +%F).sql.gz
+  ```
+
+  `radacct` grows with every session. Archive or prune old rows (`acctstoptime` older than your retention period) as your policy requires.
+- **Rotate `SQL_PASSWORD`** with `ALTER USER 'radius'@'%' IDENTIFIED BY '…'` as root, then update `.env` and run `docker compose up -d`. The `MYSQL_*` variables are only read on the database's first start.
 - **Move the CA private key offline** after `init-pki.sh`, from `data/pki/easyrsa/private/ca.key`. The running server doesn't need it, only issuing or re-issuing certificates does.
 - **Rotate `RADIUS_SECRET`** by editing `.env` and running `docker compose up -d`. Both containers read it from `.env`.
 

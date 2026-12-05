@@ -4,7 +4,7 @@ This file is for coding agents working in this repository. The user-facing docs 
 
 ## What this is
 
-One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP port (a dual-stack `udp6` listener). Users authenticate against FreeRADIUS with a username and password. The RADIUS reply attribute `Framed-Pool` picks the user's subnet, a /24 slice of the `supernet` defined in `openvpn/pools.json`. A pool can also have a `cidr6` slice of `supernet6`, which gives its users an IPv6 address as well. `Framed-Route` and `Framed-IPv6-Route` attributes add routes to the client. VPN traffic is routed **without NAT** to an upstream firewall (OPNsense in production), which enforces the policy. The container enforces only client isolation and protects its own Docker network. The container image is `debian:trixie-slim`. The host can be any Linux machine that runs Docker, so keep `README.md` host-agnostic and put host-specific setup in `docs/host-*.md` (for example [docs/host-ubuntu-26.04.md](docs/host-ubuntu-26.04.md)).
+One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP port (a dual-stack `udp6` listener). Users authenticate against FreeRADIUS with a username and password stored in MySQL. Each user is in one group (`radusergroup`), and the group's `radgroupreply` rows carry the pool and routes. The RADIUS reply attribute `Framed-Pool` picks the user's subnet, a /24 slice of the `supernet` defined in `openvpn/pools.json`. A pool can also have a `cidr6` slice of `supernet6`, which gives its users an IPv6 address as well. `Framed-Route` and `Framed-IPv6-Route` attributes add routes to the client. VPN traffic is routed **without NAT** to an upstream firewall (OPNsense in production), which enforces the policy. The container enforces only client isolation and protects its own Docker network. The container image is `debian:trixie-slim`. The host can be any Linux machine that runs Docker, so keep `README.md` host-agnostic and put host-specific setup in `docs/host-*.md` (for example [docs/host-ubuntu-26.04.md](docs/host-ubuntu-26.04.md)).
 
 ## Code map
 
@@ -15,9 +15,22 @@ One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP
 - `openvpn/entrypoint.sh` validates the config, writes `/run/openvpn/settings.json`, loads nftables, and execs `openvpn` with `--ifconfig` (and `--ifconfig-ipv6` / `--route-ipv6`) taken from `pools.json`.
 - `openvpn/server.conf` is the static OpenVPN config.
 - `openvpn/radius/dictionary` is the minimal RADIUS dictionary for `pyrad`. Any new attribute you use must be added here.
-- `freeradius/` holds the test RADIUS config and sample users.
+- `freeradius/clients.conf` lists the RADIUS clients. `freeradius/sql` configures the stock `rlm_sql` module for MySQL; connection settings come from `SQL_*` env vars, and the stock queries come from the image's `queries.conf`.
+- `mysql/init/` is run by the bundled `mysql` service (compose profile `mysql`) on its first start only:
+  - `01-schema.sql`: the vendored FreeRADIUS schema;
+  - `02-vpn.sql`: the unique key, trigger and view;
+  - `03-grants.sh`: least privilege for FreeRADIUS' user;
+  - `04-sample-data.sh`: loads the sample users when `SQL_SAMPLE_DATA=true`.
+
+  The `.sh` files are *sourced* by the image's entrypoint, so they must not use `set -u` or `exit`.
 
 ## Invariants (do not break)
+
+- **One group per user** (unique key `one_group_per_user` on `radusergroup.username`). FreeRADIUS stops at the first group without `Fall-Through`, so a second group would silently do nothing.
+- **Passwords are never stored in `radpostauth`.** The stock post-auth query writes `User-Password` into `pass`, and the `radpostauth_no_password` trigger blanks it. Keep the trigger, including on external databases.
+- **FreeRADIUS' database user is least-privilege:** read access to the user/group tables, write access only to `radacct` and `radpostauth`. Admin changes go through root or a separate admin account.
+- **If SQL is down, logins are rejected** (fail-closed). `pool { start = 0 }` keeps FreeRADIUS starting while the database is unavailable.
+- **Schema changes need a migration.** `mysql/init/` runs only on an empty `data/mysql`, so a schema change must come with SQL for existing databases.
 
 - **`pools.json` is the single source of truth** for the subnets and the gateway. Don't hard-code addresses in `server.conf` or in the scripts. `host/vpn-routes.sh` also reads the supernet from it.
 - **No `server` or `ifconfig-pool` directive in `server.conf`.** Addresses come only from `client-connect`. A user without a valid pool must be refused (fail-closed).
@@ -45,14 +58,17 @@ docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
 - Use only the stdlib `unittest`. Don't add pytest or other test dependencies.
 - Changes to the allocation or lease logic need a test in `openvpn/tests/test_vpnlib.py`. The concurrency test runs only on Linux.
 - Changes to the firewall need an assertion on the output of `nft-gen.build_ruleset()`, including the rule order.
-- `tests/e2e.sh` is the end-to-end test. Run it on the Docker host against a running stack with the sample users and pools. It covers RADIUS, IPv4 and IPv6 address assignment, isolation for both families, RADIUS routes, disconnect, accounting and IPv6 transport. Run it after any change to the hooks, `server.conf`, `pools.json` handling, the firewall or compose, and extend it when you add behaviour.
+- `tests/e2e.sh` is the end-to-end test. Run it on the Docker host against a running stack with the sample users and pools. It needs the bundled database with `SQL_SAMPLE_DATA=true`. It covers RADIUS and MySQL (view, password-free login log, grants), IPv4 and IPv6 address assignment, isolation for both families, RADIUS routes, disconnect, accounting and IPv6 transport. Run it after any change to the hooks, `server.conf`, `pools.json` handling, the firewall or compose, and extend it when you add behaviour.
 
 ## Operational pitfalls (learned on a real deployment)
 
 - **`docker compose run` for the `openvpn` service fails while the stack is up** (`Address already in use`), because the service has a fixed IP. Use `docker compose exec` once it is running. `run --no-deps` is only for `init-pki.sh`, before the first `up`.
 - **Use `exec -T` when redirecting output** (e.g. `make-profile.sh > client.ovpn`). Otherwise Docker allocates a TTY and the output gets CRLF line endings.
 - **Single-file bind mounts use `create_host_path: false`.** Without it, a missing source file makes Docker create an empty root-owned directory, which then breaks FreeRADIUS and OpenVPN in confusing ways. Keep that setting on any new file mount.
-- **FreeRADIUS reads its mounted files as `freerad`**, so they must be world-readable (644) on the host.
+- **FreeRADIUS reads its mounted files as `freerad`**, so they must be world-readable (644) on the host. That includes `freeradius/sql`.
+- **`freeradius/sql` must define `client_table`** even with `read_clients = no`. Otherwise the stock `queries.conf` fails to parse (`Reference '${client_table}' not found`).
+- **The FreeRADIUS image links Oracle's `libmysqlclient` 8.4,** which is why the bundled database is `mysql:8.4` rather than MariaDB: its auth plugins and TLS defaults match.
+- **Pipe SQL into `mysql` with `MYSQL_PWD`,** not `-p`, when parsing the output. With `-p`, the password warning ends up mixed into the result.
 - **On a hardened host, `/opt/vpn` is root-only (750),** so run compose commands as root.
 - **Scripting over SSH:** when piping a script into `ssh … bash -s`, give `docker`/`docker compose` commands `</dev/null`, or they swallow the rest of the script from stdin.
 - **OpenVPN runs `client-disconnect` even for clients that `client-connect` refused,** but without `ifconfig_pool_remote_ip`. `disconnect.py` must keep tolerating that.
