@@ -55,6 +55,11 @@ not() { ! "$@"; }
 # ping_from <user> <dst>: two pings from a test client (IPv4 or IPv6 dst).
 ping_from() { docker exec "$PREFIX-$1" ping -c2 -W2 "$2"; }
 
+# ping_tunnel <user> <dst>: ping sent into tun0 whatever the client's routes
+# say. Split-tunnel clients would otherwise reach Docker addresses over their
+# own network, and the check would not test the VPN's firewall at all.
+ping_tunnel() { docker exec "$PREFIX-$1" ping -c2 -W2 -I tun0 "$2"; }
+
 # vpn_ip <user> / vpn_ip6 <user>: the client's tun0 address (empty if none).
 vpn_ip() { docker exec "$PREFIX-$1" ip -4 -o addr show tun0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}'; }
 vpn_ip6() { docker exec "$PREFIX-$1" ip -6 -o addr show dev tun0 scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}'; }
@@ -118,6 +123,11 @@ $DC ps --status running --services 2>/dev/null | grep -qx openvpn || { echo "ope
 $DC ps --status running --services 2>/dev/null | grep -qx freeradius || { echo "freeradius is not running"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx mysql || { echo "the bundled mysql is not running (COMPOSE_PROFILES=mysql)"; exit 1; }
 poolval() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" openvpn/pools.json | head -n 1; }
+# poolval_list <key> <4|6>: first IPv4 or IPv6 entry of a top-level list (e.g. "dns").
+poolval_list() {
+    sed -n "s/^  \"$1\"[[:space:]]*:[[:space:]]*\[\(.*\)\].*/\1/p" openvpn/pools.json | tr -d ' "' | tr ',' '\n' |
+        if [ "$2" = 6 ]; then grep ':'; else grep -v ':'; fi | head -n 1
+}
 SUPERNET=$(poolval supernet); SUPERNET6=$(poolval supernet6); GATEWAY6=$(poolval gateway6)
 check "host return route $SUPERNET via br-vpn (host/vpn-routes.sh up)" sh -c "ip route show $SUPERNET | grep -q br-vpn"
 check "host return route $SUPERNET6 via br-vpn" sh -c "ip -6 route show $SUPERNET6 | grep -q br-vpn"
@@ -155,7 +165,17 @@ check "dave (no Framed-Pool) is refused"                wait_for 20 sh -c "docke
 check "alice gets an IPv6 in staff (2001:db8:8:1::/64)"      in_pool6 alice 2001:db8:8:1:
 check "bob gets an IPv6 in contractors (2001:db8:8:2::/64)"  in_pool6 bob 2001:db8:8:2:
 check "carol (IPv4-only pool) gets no IPv6"                  not in_pool6 carol 2
-check "carol (IPv4-only full tunnel) is pushed block-ipv6"   sh -c "docker logs $PREFIX-carol 2>&1 | grep -q block-ipv6"
+
+echo "== split tunnel, resolvers and domain (top-level dns/domain in pools.json)"
+DNS4=$(poolval_list dns 4); DNS6=$(poolval_list dns 6); DOMAIN=$(poolval domain)
+for u in alice bob carol; do
+    check "$u: split tunnel (no redirect-gateway pushed)"  not sh -c "docker logs $PREFIX-$u 2>&1 | grep -q redirect-gateway"
+done
+check "alice: internet still via her own default route"   not sh -c "docker exec $PREFIX-alice ip route get 1.1.1.1 | grep -q tun0"
+check "alice: pushed resolver $DNS4 and domain $DOMAIN"    sh -c "docker logs $PREFIX-alice 2>&1 | grep 'PUSH_REPLY' | grep 'dhcp-option DNS $DNS4' | grep -q 'dhcp-option DOMAIN $DOMAIN'"
+check "alice: resolver $DNS4 routed into the tunnel"       sh -c "docker exec $PREFIX-alice ip route get $DNS4 | grep -q 'dev tun0'"
+check "alice: IPv6 resolver $DNS6 pushed and routed"       sh -c "docker logs $PREFIX-alice 2>&1 | grep -q 'dhcp-option DNS6 $DNS6' && docker exec $PREFIX-alice ip -6 route get $DNS6 | grep -q 'dev tun0'"
+check "carol (IPv4-only pool): resolver $DNS4 but no IPv6 resolver" sh -c "docker logs $PREFIX-carol 2>&1 | grep 'PUSH_REPLY' | grep 'dhcp-option DNS $DNS4' | grep -vq 'DNS6'"
 
 echo "== client isolation"
 A=$(vpn_ip alice); B=$(vpn_ip bob); C=$(vpn_ip carol)
@@ -166,14 +186,15 @@ check "bob -> alice blocked"             not ping_from bob "$A"
 check "alice -> carol blocked"           not ping_from alice "$C"
 check "carol -> alice blocked"           not ping_from carol "$A"
 check "carol -> bob blocked"             not ping_from carol "$B"
-check "alice -> RADIUS server blocked"   not ping_from alice 172.30.0.20
-check "alice -> Docker network blocked"  not ping_from alice 172.30.0.1
+check "alice -> RADIUS server blocked"   not ping_tunnel alice 172.30.0.20
+check "alice -> Docker network blocked"  not ping_tunnel alice 172.30.0.1
 A6=$(vpn_ip6 alice); B6=$(vpn_ip6 bob)
 check "alice -> IPv6 gateway $GATEWAY6"  ping_from alice "$GATEWAY6"
 check "bob -> IPv6 gateway $GATEWAY6"    ping_from bob "$GATEWAY6"
 check "alice -> bob blocked (IPv6)"      not ping_from alice "$B6"
 check "bob -> alice blocked (IPv6)"      not ping_from bob "$A6"
-check "alice -> RADIUS server blocked (IPv6)"  not ping_from alice fd00:172:30::20
+check "alice -> RADIUS server blocked (IPv6)"  not ping_tunnel alice fd00:172:30::20
+check "alice -> Docker network blocked (IPv6)" not ping_tunnel alice fd00:172:30::1
 
 echo "== RADIUS routes (the groups' Framed-Route / Framed-IPv6-Route)"
 # bob is split-tunnel, so this route can only come from RADIUS.

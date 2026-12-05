@@ -3,24 +3,21 @@
   "gateway": "10.8.0.1",
   "supernet6": "2001:db8:8::/48",
   "gateway6": "2001:db8:8::1",
+  "dns": ["10.255.255.53", "2001:db8:ffff::53"],
+  "domain": "corp.example.com",
   "default_pool": null,
   "pools": {
     "staff": {
       "cidr": "10.8.1.0/24",
-      "cidr6": "2001:db8:8:1::/64",
-      "redirect_gateway": true,
-      "dns": ["1.1.1.1", "9.9.9.9", "2606:4700:4700::1111"]
+      "cidr6": "2001:db8:8:1::/64"
     },
     "contractors": {
       "cidr": "10.8.2.0/24",
       "cidr6": "2001:db8:8:2::/64",
-      "redirect_gateway": false,
       "push_routes": ["192.168.50.0/24"]
     },
     "admins": {
-      "cidr": "10.8.10.0/24",
-      "redirect_gateway": true,
-      "dns": ["1.1.1.1"]
+      "cidr": "10.8.10.0/24"
     }
   }
 }

@@ -81,6 +81,37 @@ def _network(value, version, what):
     return net
 
 
+# A DNS domain name: dot-separated labels of letters, digits and inner
+# hyphens. Strict on purpose: the value ends up inside a pushed option string.
+_DOMAIN_RE = re.compile(r"(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*")
+
+
+def _parse_dns(values, what):
+    """Split a list of resolver addresses into (ipv4, ipv6) string lists.
+
+    what prefixes the error message. Raises ConfigError on a bad entry.
+    """
+    if not isinstance(values, list):
+        raise ConfigError(f"{what}: dns must be a list of addresses")
+    dns, dns6 = [], []
+    for d in values:
+        try:
+            a = ipaddress.ip_address(d)
+        except ValueError as e:
+            raise ConfigError(f"{what}: {e}")
+        (dns if a.version == 4 else dns6).append(str(a))
+    return dns, dns6
+
+
+def _parse_domain(value, what):
+    """Validate a DNS domain name (or None/"" for none); return it or None."""
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str) or not _DOMAIN_RE.fullmatch(value):
+        raise ConfigError(f"{what}: invalid domain {value!r}")
+    return value.lower()
+
+
 def load_pools(path=None):
     """Load and validate pools.json; return the parsed configuration.
 
@@ -96,6 +127,11 @@ def load_pools(path=None):
         (a pool's cidr6 is optional: pools without it are IPv4-only)
       - push_routes / dns entries parse as networks / addresses; IPv6 ones
         are only allowed in pools that have a cidr6
+      - domain is a valid DNS name
+      - the top-level "dns" and "domain" are the defaults for every pool; a
+        pool's own "dns" / "domain" key replaces them (an empty list or null
+        means none). Top-level IPv6 resolvers are left out for IPv4-only
+        pools, which could not reach them.
       - default_pool refers to a defined pool
       - the removed "allow" / "peers" keys are not used (see below)
 
@@ -110,7 +146,8 @@ def load_pools(path=None):
          "supernet6": IPv6Network | None, "gateway6": IPv6Address | None,
          "default_pool": str | None,
          "pools": {name: {"network", "network6", "push_routes",
-                          "push_routes6", "dns", "dns6", "redirect_gateway"}}}
+                          "push_routes6", "dns", "dns6", "domain",
+                          "redirect_gateway"}}}
 
     Raises ConfigError with a human-readable message on any problem.
     """
@@ -141,6 +178,10 @@ def load_pools(path=None):
             raise ConfigError(f"invalid gateway6: {e}")
         if gateway6 not in supernet6:
             raise ConfigError(f"gateway6 {gateway6} is outside supernet6 {supernet6}")
+
+    # Resolvers and search domain pushed to every pool that doesn't set its own.
+    default_dns, default_dns6 = _parse_dns(raw.get("dns", []), "dns")
+    default_domain = _parse_domain(raw.get("domain"), "domain")
 
     pools = {}
     for name, p in (raw.get("pools") or {}).items():
@@ -181,18 +222,22 @@ def load_pools(path=None):
                 raise ConfigError(f"pool {name}: {net6} overlaps pool {other_name}")
 
         # Routes and DNS servers may mix IPv4 and IPv6 entries.
-        routes, routes6, dns, dns6 = [], [], [], []
+        routes, routes6 = [], []
         try:
             for c in p.get("push_routes", []):
                 r = ipaddress.ip_network(c)
                 (routes if r.version == 4 else routes6).append(r)
-            for d in p.get("dns", []):
-                a = ipaddress.ip_address(d)
-                (dns if a.version == 4 else dns6).append(str(a))
         except ValueError as e:
             raise ConfigError(f"pool {name}: {e}")
+        if "dns" in p:
+            dns, dns6 = _parse_dns(p["dns"] or [], f"pool {name}")
+        else:
+            # Inherited resolvers: IPv6 ones only if the pool has IPv6.
+            dns, dns6 = list(default_dns), list(default_dns6) if net6 else []
         if (routes6 or dns6) and net6 is None:
             raise ConfigError(f"pool {name}: IPv6 routes or DNS servers need a cidr6")
+        domain = (_parse_domain(p["domain"], f"pool {name}") if "domain" in p
+                  else default_domain)
 
         pools[name] = {
             "network": net,
@@ -201,6 +246,9 @@ def load_pools(path=None):
             "push_routes6": routes6,
             "dns": dns,
             "dns6": dns6,
+            "domain": domain,
+            # Split tunnel unless the pool asks for everything to go through
+            # the VPN.
             "redirect_gateway": bool(p.get("redirect_gateway", False)),
         }
 
@@ -324,7 +372,11 @@ def build_client_config(cfg, pool_name, ip, attrs, warn=None, ip6=None):
     - Routes are the pool's push_routes plus the user's RADIUS Framed-Route /
       Framed-IPv6-Route values (see client_routes; warn receives messages
       about skipped ones).
-    - DNS servers are pushed as DNS (IPv4) or DNS6 (IPv6) options.
+    - DNS servers are pushed as DNS (IPv4) or DNS6 (IPv6) options, and the
+      domain as DOMAIN (the client's DNS suffix / search domain). In a split
+      tunnel, each resolver that no other route covers also gets a host route
+      into the tunnel: otherwise an internal resolver would be unreachable,
+      and a public one would be queried outside the VPN.
     - A RADIUS Session-Timeout becomes OpenVPN's per-client session-timeout,
       which disconnects the client after that many seconds.
 
@@ -343,6 +395,10 @@ def build_client_config(cfg, pool_name, ip, attrs, warn=None, ip6=None):
         if not ip6:
             lines.append('push "block-ipv6"')
     routes4, routes6 = client_routes(cfg, pool_name, attrs, warn)
+    if not pool["redirect_gateway"]:
+        routes4 += _resolver_routes(pool["dns"], cfg["supernet"], routes4)
+        if ip6:
+            routes6 += _resolver_routes(pool["dns6"], cfg["supernet6"], routes6)
     for net in routes4:
         lines.append(f'push "route {net.network_address} {net.netmask}"')
     if ip6:
@@ -353,10 +409,27 @@ def build_client_config(cfg, pool_name, ip, attrs, warn=None, ip6=None):
     if ip6:
         for d in pool["dns6"]:
             lines.append(f'push "dhcp-option DNS6 {d}"')
+    if pool["domain"]:
+        lines.append(f'push "dhcp-option DOMAIN {pool["domain"]}"')
     timeout = first(attrs.get("Session-Timeout"))
     if timeout:
         lines.append(f"session-timeout {int(timeout)}")
     return lines
+
+
+def _resolver_routes(resolvers, supernet, routes):
+    """Host routes for resolvers not already reached through the tunnel.
+
+    A resolver inside the VPN supernet is on-link, and one inside a pushed
+    route is covered by it; every other one gets a /32 (or /128).
+    """
+    extra = []
+    for d in resolvers:
+        addr = ipaddress.ip_address(d)
+        if (supernet is not None and addr in supernet) or any(addr in r for r in routes):
+            continue
+        extra.append(ipaddress.ip_network(addr))
+    return extra
 
 
 def first(values):
@@ -709,7 +782,9 @@ def main(argv):
         if cmd == "check":
             cfg = load_pools()
             for name, p in cfg["pools"].items():
-                print(f"pool {name}: {p['network']}" + (f", {p['network6']}" if p["network6"] else ""))
+                print(f"pool {name}: {p['network']}" + (f", {p['network6']}" if p["network6"] else "")
+                      + (", full tunnel" if p["redirect_gateway"] else ", split tunnel")
+                      + f", dns {' '.join(p['dns'] + p['dns6']) or '-'}, domain {p['domain'] or '-'}")
             print(f"gateway {cfg['gateway']}/{cfg['supernet'].prefixlen}"
                   + (f", gateway6 {cfg['gateway6']}/{cfg['supernet6'].prefixlen}" if cfg["supernet6"] else "")
                   + f", default_pool={cfg['default_pool']}")

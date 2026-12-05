@@ -147,6 +147,34 @@ class TestConfig(Base):
         self.bad(tiny_x={"dns": ["2606:4700:4700::1111"]})        # IPv6 DNS, IPv4-only pool
         self.bad(tiny_x={"push_routes": ["2001:db8:50::/48"]})    # IPv6 route, IPv4-only pool
 
+    def test_default_dns_and_domain(self):
+        """Top-level dns/domain apply to pools without their own; pool keys replace them."""
+        cfg = json.loads(json.dumps(BASE))
+        cfg["dns"] = ["10.0.0.53", "2001:db8:53::53"]
+        cfg["domain"] = "Corp.Example.com"
+        cfg["pools"]["other"] = {"cidr": "10.8.3.0/24", "cidr6": "2001:db8:8:3::/64",
+                                 "dns": [], "domain": None}
+        pools = vpnlib.load_pools(write_cfg(self.dir, cfg))["pools"]
+        # tiny inherits, but only the IPv4 resolver (it has no IPv6).
+        self.assertEqual((pools["tiny"]["dns"], pools["tiny"]["dns6"]), (["10.0.0.53"], []))
+        self.assertEqual(pools["tiny"]["domain"], "corp.example.com")
+        # staff keeps its own resolvers but inherits the domain.
+        self.assertEqual(pools["staff"]["dns"], ["1.1.1.1"])
+        self.assertEqual(pools["staff"]["domain"], "corp.example.com")
+        # other explicitly has none.
+        self.assertEqual((pools["other"]["dns"], pools["other"]["dns6"], pools["other"]["domain"]),
+                         ([], [], None))
+
+    def test_dns_and_domain_validation(self):
+        """Bad resolvers and domains are rejected, at the top level and per pool."""
+        for key, value in (("dns", ["not-an-ip"]), ("dns", "10.0.0.53"), ("domain", "bad domain"),
+                           ("domain", "-x.example"), ("domain", 'x"; push "route'), ("domain", 7)):
+            cfg = json.loads(json.dumps(BASE))
+            cfg[key] = value
+            with self.subTest(top=key, value=value), self.assertRaises(vpnlib.ConfigError):
+                vpnlib.load_pools(write_cfg(self.dir, cfg))
+        self.bad(tiny_x={"domain": "a..b"})
+
     def test_removed_filter_keys_rejected(self):
         """The old per-pool "allow"/"peers" filters fail loudly instead of being ignored."""
         self.bad(pool_x={"allow": ["0.0.0.0/0"]})
@@ -271,6 +299,36 @@ class TestClientConfig(Base):
         self.assertIn('push "redirect-gateway def1 ipv6 bypass-dhcp"', lines)
         self.assertIn('push "block-ipv6"', lines)
         self.assertFalse(any("ifconfig-ipv6-push" in l for l in lines))
+
+    def test_split_tunnel_routes_resolvers_and_pushes_domain(self):
+        """Split tunnel: resolvers not otherwise routed get host routes; DOMAIN is pushed."""
+        cfg = json.loads(json.dumps(BASE))
+        cfg["domain"] = "corp.example.com"
+        cfg["pools"]["tiny"]["dns"] = ["10.0.0.53", "192.168.50.53", "10.8.0.1"]
+        cfg = vpnlib.load_pools(write_cfg(self.dir, cfg))
+        lines = vpnlib.build_client_config(cfg, "tiny", "10.8.2.1", {})
+        routes = [l for l in lines if l.startswith('push "route ')]
+        # 192.168.50.53 is inside the pool route and 10.8.0.1 inside the supernet.
+        self.assertEqual(routes, ['push "route 192.168.50.0 255.255.255.0"',
+                                  'push "route 10.0.0.53 255.255.255.255"'])
+        self.assertIn('push "dhcp-option DNS 10.0.0.53"', lines)
+        self.assertIn('push "dhcp-option DOMAIN corp.example.com"', lines)
+        self.assertFalse(any("redirect-gateway" in l for l in lines))
+
+    def test_split_tunnel_routes_ipv6_resolvers(self):
+        """The same for IPv6 resolvers, when the client has IPv6."""
+        cfg = json.loads(json.dumps(BASE))
+        cfg["pools"]["staff"]["redirect_gateway"] = False
+        cfg = vpnlib.load_pools(write_cfg(self.dir, cfg))
+        lines = vpnlib.build_client_config(cfg, "staff", "10.8.1.7", {}, ip6="2001:db8:8:1::5")
+        self.assertIn('push "route 1.1.1.1 255.255.255.255"', lines)
+        self.assertIn('push "route-ipv6 2606:4700:4700::1111/128"', lines)
+
+    def test_full_tunnel_needs_no_resolver_routes(self):
+        """With redirect-gateway everything goes through the tunnel already."""
+        lines = vpnlib.build_client_config(self.cfg, "staff", "10.8.1.7", {}, ip6="2001:db8:8:1::5")
+        self.assertNotIn('push "route 1.1.1.1 255.255.255.255"', lines)
+        self.assertIn('push "dhcp-option DNS 1.1.1.1"', lines)
 
     def test_routes_and_timeout(self):
         """Split-tunnel routes are pushed and Session-Timeout becomes session-timeout."""

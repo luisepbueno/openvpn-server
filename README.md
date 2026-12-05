@@ -20,7 +20,9 @@ client traffic ─> tun0 ─> container (client isolation only) ─> Docker host
 
 - **Pools** are slices of one supernet ([openvpn/pools.json](openvpn/pools.json)): a /24 of `10.8.0.0/16`, and optionally a /64 of the IPv6 `supernet6` (`2001:db8:8::/48` in the sample). Every client gets the IPv4 supernet mask, so the gateway 10.8.0.1 is always reachable. For IPv6 it also gets a route to `supernet6`, which reaches the gateway `2001:db8:8::1`.
 - **IPv6 is optional, per pool.** A pool with `cidr6` hands out an IPv6 address as well. That address is independent of the IPv4 one: a random interface ID, so it can't be guessed from the IPv4 address. Pools without `cidr6` are IPv4-only.
+- **Split tunnel by default.** Clients send only the VPN subnet and their routes through the tunnel. Everything else uses their own internet connection. A pool can opt into full tunnel with `redirect_gateway`.
 - **Routes come from two places:** the pool's `push_routes` and the user's RADIUS `Framed-Route` / `Framed-IPv6-Route` attributes. They're merged without duplicates.
+- **Every client receives the resolvers and the domain name** set in `pools.json`. A pool can override them.
 - **The upstream firewall makes the policy decisions.** Traffic isn't NATed, so it sees each client's real address (`10.8.1.x` / `2001:db8:8:1::/64` = staff, `10.8.2.x` / `2001:db8:8:2::/64` = contractors, …) and can filter per group or per user.
 - **The container enforces only what the upstream firewall can't:**
   - **Client isolation:** VPN clients never reach each other, neither directly nor hairpinned back through the upstream network.
@@ -35,7 +37,7 @@ client traffic ─> tun0 ─> container (client isolation only) ─> Docker host
 |---|---|
 | `docker-compose.yml` | `openvpn`, `freeradius` and `mysql` on a private dual-stack network (172.30.0.0/24, fd00:172:30::/64) |
 | `openvpn/server.conf` | OpenVPN 2.6 server config |
-| `openvpn/pools.json` | Subnets and per-pool client settings (routes, DNS, redirect-gateway) |
+| `openvpn/pools.json` | Subnets, resolvers and domain, and per-pool client settings (routes, DNS, full or split tunnel) |
 | `openvpn/scripts/` | Hook scripts (`auth.py`, `connect.py`, `disconnect.py`), `vpnlib.py`, `nft-gen.py`, `radtest.py` |
 | `openvpn/tools/` | `init-pki.sh`, `make-profile.sh` |
 | `freeradius/` | `clients.conf` and the `sql` module config (users, groups and accounting in MySQL) |
@@ -104,22 +106,34 @@ Edit [openvpn/pools.json](openvpn/pools.json), then run `docker compose restart 
 "gateway": "10.8.0.1",                    // the server's tun0 address
 "supernet6": "2001:db8:8::/48",           // optional: all IPv6 pools live in here
 "gateway6": "2001:db8:8::1",              // optional, defaults to the first address of supernet6
+"dns": ["10.255.255.53", "2001:db8:ffff::53"],  // resolvers pushed to every pool, IPv4 or IPv6
+"domain": "corp.example.com",             // DNS domain (suffix / search domain) pushed to every pool
 "pools": {
   "contractors": {
     "cidr": "10.8.2.0/24",                // must be inside "supernet", must not overlap other pools
     "cidr6": "2001:db8:8:2::/64",         // optional; inside "supernet6", /64 to /124
-    "redirect_gateway": false,            // true = all client traffic (IPv4 and IPv6) goes through the VPN
     "push_routes": ["192.168.50.0/24"],   // routes for everyone in this pool, IPv4 or IPv6 (RADIUS can add more)
-    "dns": []                             // pushed DNS servers, IPv4 or IPv6
+    "redirect_gateway": false,            // optional, default false (split tunnel); true = all traffic through the VPN
+    "dns": ["10.20.0.53"],                // optional: replaces the top-level resolvers ([] = none)
+    "domain": "contractors.example.com"   // optional: replaces the top-level domain (null = none)
   }
 }
 ```
+
+Tunnel mode, resolvers and domain:
+- **Split tunnel (the default):** only the VPN subnet, the pool's `push_routes` and the group's RADIUS routes go through the tunnel.
+- **Resolvers are routed through the tunnel.** In a split tunnel, the client also gets a host route (/32 or /128) to each resolver that no other route covers, so DNS queries go through the VPN. Otherwise an internal resolver would be unreachable. The upstream firewall must allow VPN clients to reach the resolvers.
+- **Full tunnel (`"redirect_gateway": true`):** the server pushes `redirect-gateway def1 ipv6 bypass-dhcp`, and all traffic goes through the VPN. Internet access then needs outbound NAT for `10.8.0.0/16` on the upstream firewall.
+- **How resolvers and the domain are sent:** as `dhcp-option DNS` / `DNS6` / `DOMAIN`. The domain is the client's DNS suffix: short names like `intranet` resolve as `intranet.corp.example.com`.
+- **Which clients apply them:** Windows, macOS, iOS and Android clients apply them automatically. Linux clients need a helper script (see [examples/client.sample.conf](examples/client.sample.conf)).
+- **IPv6 resolvers** are pushed only to clients with an IPv6 address. Top-level IPv6 resolvers are left out for IPv4-only pools.
+- **`vpnlib.py check`** shows every pool's tunnel mode, resolvers and domain.
 
 IPv6 details:
 - **Prefix lengths are limited.** OpenVPN only accepts IPv6 prefixes from /64 to /124 on a tun device. tun0 therefore gets `gateway6/64`, and the rest of `supernet6` is reached through a route, on the server and on each client.
 - **Use /64 pools.** Addresses in a /64 are random. Smaller pools hand out addresses in order.
 - **IPv6 settings need an IPv6 pool.** IPv6 routes and DNS servers are only allowed in pools with `cidr6`.
-- **IPv4-only full-tunnel pools block IPv6.** A `redirect_gateway` pool without `cidr6` (like `admins` in the sample) pushes `block-ipv6`, so the client's IPv6 traffic is rejected instead of leaking past the VPN.
+- **IPv4-only full-tunnel pools block IPv6.** A `redirect_gateway` pool without `cidr6` pushes `block-ipv6`, so the client's IPv6 traffic is rejected instead of leaking past the VPN.
 - **Removing `supernet6` and every `cidr6` turns IPv6 in the tunnel off.** The listener stays dual-stack.
 
 There's no per-pool firewall here: the upstream firewall filters by pool subnet. The old `allow` and `peers` keys are rejected with an error, so no one assumes a filter is active when it isn't.
@@ -247,12 +261,16 @@ The script starts throw-away OpenVPN client containers as `alice`, `bob`, `carol
 - **Addresses:**
   - alice gets `10.8.1.x` and `2001:db8:8:1:…` (staff);
   - bob gets `10.8.2.x` and `2001:db8:8:2:…` (contractors);
-  - carol gets `10.8.10.x` (admins, IPv4-only) and is pushed `block-ipv6`;
+  - carol gets `10.8.10.x` (admins, IPv4-only) and no IPv6;
   - dave has no pool and is refused.
 - **Host routing:** the return routes for both supernets are installed.
+- **Split tunnel and DNS:**
+  - no client gets `redirect-gateway`, and alice's internet traffic stays outside the tunnel;
+  - alice receives the top-level resolvers (IPv4 and IPv6) and the domain, with routes to the resolvers through the tunnel;
+  - carol (IPv4-only) gets no IPv6 resolver.
 - **Client isolation, over IPv4 and IPv6:** everyone reaches the gateway, but no client reaches any other client, and none reaches the RADIUS server or the Docker network.
 - **RADIUS routes:**
-  - bob, who is split-tunnel, gets the `Framed-Route` to `10.255.255.1` and the `Framed-IPv6-Route` to `2001:db8:ffff::1`.
+  - bob gets the `Framed-Route` to `10.255.255.1` and the `Framed-IPv6-Route` to `2001:db8:ffff::1`.
   - The clients can ping those addresses, if they exist on the host.
   - tcpdump on the host shows bob's real IPv4 and IPv6 addresses, proving there's no NAT.
 - **Disconnect and accounting:** bob's lease is released at once, and his session is closed in `radacct` with both addresses. His group's `Session-Timeout` was applied.
