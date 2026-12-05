@@ -1,6 +1,6 @@
 #!/bin/sh
-# End-to-end test of a running stack, using the sample users and pools
-# (users and groups in the bundled MySQL, openvpn/pools.json as shipped).
+# End-to-end test of a running stack, using the sample users, groups and
+# pools in the bundled MySQL (mysql/init/04-sample-data.sh).
 #
 # Needs the bundled database (COMPOSE_PROFILES=mysql) loaded with the sample
 # data (SQL_SAMPLE_DATA=true on its first start).
@@ -12,8 +12,10 @@
 #
 # It starts throw-away OpenVPN client containers (alice, bob, carol, dave)
 # that connect to the server through the host's published UDP port, checks
-# IPv4 and IPv6 addresses, client isolation, RADIUS routes, routed (non-NAT)
-# forwarding, disconnect handling, accounting and IPv6 transport, then removes
+# IPv4 and IPv6 addresses (assigned by FreeRADIUS from vpn_ippool), lease
+# renewal on re-authentication, client isolation, RADIUS routes, routed
+# (non-NAT) forwarding, disconnect handling (leases freed), accounting and
+# IPv6 transport, then removes
 # them. The clients run on a throw-away dual-stack Docker network (containers
 # on IPv4-only networks have IPv6 disabled).
 #   E2E_REMOTE         IPv4 address the test clients connect to
@@ -105,17 +107,50 @@ tun_matches() {
     docker exec "$PREFIX-$1" ip "-$2" -o addr show dev tun0 scope global 2>/dev/null | awk '{print $4}' | grep -q "$3"
 }
 
-# Sample pools (openvpn/pools.json): every pool has its own subnet and
-# gateway; contractors is deliberately outside 10.8.0.0/16.
+# Sample pools (vpn_pools): every pool has its own subnet and gateway;
+# contractors is deliberately outside 10.8.0.0/16.
 STAFF_GW=10.8.1.1;       STAFF_GW6=2001:db8:8:1::1
 CONTRACTORS_GW=10.20.2.1; CONTRACTORS_GW6=2001:db8:20:2::1
 ADMINS_GW=10.8.10.1
 
-# start_client <user> <profile>: run a throw-away OpenVPN client container.
+# start_client <user> <profile> [openvpn options...]: run a throw-away
+# OpenVPN client container.
 start_client() {
-    docker rm -f "$PREFIX-$1" >/dev/null 2>&1
-    docker run -d --name "$PREFIX-$1" --network "$NET" --cap-add NET_ADMIN --device /dev/net/tun \
-        -v "$WORK:/c:ro" --entrypoint openvpn "$IMAGE" --config "/c/$2" --auth-user-pass "/c/$1.txt" >/dev/null
+    u=$1 profile=$2; shift 2
+    docker rm -f "$PREFIX-$u" >/dev/null 2>&1
+    docker run -d --name "$PREFIX-$u" --network "$NET" --cap-add NET_ADMIN --device /dev/net/tun \
+        -v "$WORK:/c:ro" --entrypoint openvpn "$IMAGE" --config "/c/$profile" --auth-user-pass "/c/$u.txt" "$@" >/dev/null
+}
+
+# Address pool (vpn_ippool) helpers, queried as root.
+# ippool_has <pool> <4|6> <count>: the pool has exactly <count> addresses.
+ippool_has() { [ "$(sql_root "SELECT COUNT(*) FROM vpn_ippool WHERE pool_name = '$1' AND family = $2")" = "$3" ]; }
+# no_gateway_in_ippool: no pool gateway is ever handed out.
+no_gateway_in_ippool() {
+    [ "$(sql_root "SELECT COUNT(*) FROM vpn_ippool i JOIN vpn_pools p ON p.name = i.pool_name
+                   WHERE i.address IN (p.gateway, IFNULL(p.gateway6, ''))")" = 0 ]
+}
+# leased <user> <4|6> <address>: <address> is leased to <user> (vpn_leases view).
+leased() {
+    [ -n "$3" ] && [ "$(sql_root "SELECT COUNT(*) FROM vpn_leases WHERE username = '$1' AND family = $2 AND address = '$3'")" = 1 ]
+}
+# lease_count <user>: live leases of <user> in vpn_ippool.
+lease_count() { sql_root "SELECT COUNT(*) FROM vpn_leases WHERE username = '$1'"; }
+no_db_lease() { [ "$(lease_count "$1")" = 0 ]; }
+# setting <name> [4|6]: a vpn_settings value, or its first IPv4 / IPv6 entry.
+setting() {
+    v=$(sql_root "SELECT value FROM vpn_settings WHERE name = '$1'")
+    if [ $# -lt 2 ]; then echo "$v"; return; fi
+    echo "$v" | tr ' ' '\n' | if [ "$2" = 6 ]; then grep ':'; else grep -v ':'; fi | head -n 1
+}
+# snapshot_complete: data/vpn/pools.json has as many pools as vpn_pools.
+snapshot_complete() {
+    [ "$(grep -c '"cidr"' data/vpn/pools.json)" = "$(sql_root "SELECT COUNT(*) FROM vpn_pools")" ]
+}
+# reauthenticated <user> <since>: the server accepted <user> at least twice
+# since <since> (the first login and a TLS renegotiation).
+reauthenticated() {
+    [ "$($DC logs --since "$2" openvpn 2>/dev/null | grep -c "\[auth\] accept '$1'")" -ge 2 ]
 }
 
 # tcpdump_src <src> <filter> <user> <dst>: does the host see <src> on br-vpn
@@ -133,19 +168,25 @@ echo "== preconditions"
 $DC ps --status running --services 2>/dev/null | grep -qx openvpn || { echo "openvpn is not running (docker compose up -d)"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx freeradius || { echo "freeradius is not running"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx mysql || { echo "the bundled mysql is not running (COMPOSE_PROFILES=mysql)"; exit 1; }
-poolval() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" openvpn/pools.json | head -n 1; }
-# poolval_list <key> <4|6>: first IPv4 or IPv6 entry of a top-level list (e.g. "dns").
-poolval_list() {
-    sed -n "s/^  \"$1\"[[:space:]]*:[[:space:]]*\[\(.*\)\].*/\1/p" openvpn/pools.json | tr -d ' "' | tr ',' '\n' |
-        if [ "$2" = 6 ]; then grep ':'; else grep -v ':'; fi | head -n 1
-}
 # Every pool's cidr / cidr6 needs its own return route (host/vpn-routes.sh up).
-for net in $(grep -o '"cidr"[[:space:]]*:[[:space:]]*"[^"]*"' openvpn/pools.json | sed 's/.*"\([^"]*\)"$/\1/'); do
+for net in $(sql_root "SELECT cidr FROM vpn_pools"); do
     check "host return route $net via br-vpn" sh -c "ip -4 route show $net | grep -q br-vpn"
 done
-for net in $(grep -o '"cidr6"[[:space:]]*:[[:space:]]*"[^"]*"' openvpn/pools.json | sed 's/.*"\([^"]*\)"$/\1/'); do
+for net in $(sql_root "SELECT cidr6 FROM vpn_pools WHERE cidr6 IS NOT NULL"); do
     check "host return route $net via br-vpn" sh -c "ip -6 route show $net | grep -q br-vpn"
 done
+check "pool snapshot data/vpn/pools.json has every pool"  snapshot_complete
+
+echo "== address pool (vpn_ippool, filled by OpenVPN at startup)"
+# The sample pools are /24s: 254 hosts minus the gateway, and as many IPv6
+# addresses as IPv4 ones.
+check "staff: 253 IPv4 addresses"                     ippool_has staff 4 253
+check "staff: 253 IPv6 addresses"                     ippool_has staff 6 253
+check "contractors: 253 IPv4 addresses"               ippool_has contractors 4 253
+check "contractors: 253 IPv6 addresses"               ippool_has contractors 6 253
+check "admins (IPv4-only): 253 IPv4 addresses"        ippool_has admins 4 253
+check "admins (IPv4-only): no IPv6 addresses"         ippool_has admins 6 0
+check "no pool gateway is in vpn_ippool"              no_gateway_in_ippool
 
 echo "== RADIUS (users and groups from MySQL)"
 check "vpn_users: alice in group staff, pool staff"  user_row alice "$(printf 'staff	staff')"
@@ -186,8 +227,16 @@ check "bob's IPv6 is a /64 of his pool"                       tun_matches bob 6 
 check "alice is pushed her pool's gateway $STAFF_GW"          sh -c "docker logs $PREFIX-alice 2>&1 | grep PUSH_REPLY | grep -q 'route-gateway $STAFF_GW,'"
 check "bob is pushed his pool's gateway $CONTRACTORS_GW"      sh -c "docker logs $PREFIX-bob 2>&1 | grep PUSH_REPLY | grep -q 'route-gateway $CONTRACTORS_GW,'"
 
-echo "== split tunnel, resolvers and domain (top-level dns/domain in pools.json)"
-DNS4=$(poolval_list dns 4); DNS6=$(poolval_list dns 6); DOMAIN=$(poolval domain)
+echo "== leases in vpn_ippool (FreeRADIUS sqlippool)"
+A=$(vpn_ip alice); A6=$(vpn_ip6 alice)
+check "alice's $A is leased to her"           leased alice 4 "$A"
+check "alice's $A6 is leased to her"          leased alice 6 "$A6"
+check "bob's IPv4 and IPv6 are leased to him" sh -c "[ \"\$1\" = 2 ]" _ "$(lease_count bob)"
+check "carol (IPv4-only pool) holds one lease" sh -c "[ \"\$1\" = 1 ]" _ "$(lease_count carol)"
+check "dave (no group) holds no lease"        no_db_lease dave
+
+echo "== split tunnel, resolvers and domain (vpn_settings dns/domain)"
+DNS4=$(setting dns 4); DNS6=$(setting dns 6); DOMAIN=$(setting domain)
 for u in alice bob carol; do
     check "$u: split tunnel (no redirect-gateway pushed)"  not sh -c "docker logs $PREFIX-$u 2>&1 | grep -q redirect-gateway"
 done
@@ -249,6 +298,7 @@ check "bob holds a lease"                has_lease bob
 SID=$($DC exec -T openvpn python3 -c "import sys; sys.path.insert(0, '/etc/openvpn/scripts'); import vpnlib; print(''.join(l['session_id'] for l in vpnlib.list_leases().values() if l['username'] == 'bob'))")
 docker stop -t 10 "$PREFIX-bob" >/dev/null
 check "bob's lease released on disconnect"  wait_for 15 no_lease bob
+check "bob's addresses freed in vpn_ippool" wait_for 10 no_db_lease bob
 check "Accounting-Stop for bob's session in radacct (IPv4 + IPv6)" wait_for 10 acct_stopped "$SID"
 check "bob's group Session-Timeout (28800) applied" sh -c "$DC logs openvpn 2>&1 | grep -q 'bob/.*session-timeout 28800'"
 
@@ -262,6 +312,21 @@ if [ -n "$REMOTE6" ]; then
 else
     skip "IPv6 transport" "this host has no global IPv6 address (set E2E_REMOTE6)"
 fi
+
+echo "== lease renewal on re-authentication"
+# A fresh connection for alice that renegotiates every 15 s, so the server
+# re-authenticates her (hourly in production) while the test watches.
+T1=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+start_client alice client.ovpn --reneg-sec 15
+wait_for 30 in_pool alice 10.8.1.; wait_for 10 in_pool6 alice 2001:
+A=$(vpn_ip alice); A6=$(vpn_ip6 alice)
+check "alice reconnects with $A and $A6"       leased alice 4 "$A"
+check "alice is re-authenticated (renegotiation)" wait_for 45 reauthenticated alice "$T1"
+sleep 2
+check "... keeps her IPv4 address"             sh -c "[ \"\$1\" = \"\$2\" ]" _ "$(vpn_ip alice)" "$A"
+check "... keeps her IPv6 address"             sh -c "[ \"\$1\" = \"\$2\" ]" _ "$(vpn_ip6 alice)" "$A6"
+check "... and holds exactly her two leases"   sh -c "[ \"\$1\" = 2 ]" _ "$(lease_count alice)"
+check "... which are still hers in vpn_ippool" leased alice 6 "$A6"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "$FAILS CHECK(S) FAILED"; fi

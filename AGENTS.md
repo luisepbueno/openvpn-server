@@ -4,24 +4,26 @@ This file is for coding agents working in this repository. The user-facing docs 
 
 ## What this is
 
-One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP port (a dual-stack `udp6` listener). Users authenticate against FreeRADIUS with a username and password stored in MySQL. Each user is in one group (`radusergroup`), and the group's `radgroupreply` rows carry the pool and routes. The RADIUS reply attribute `Framed-Pool` picks the user's pool in `openvpn/pools.json`. Every pool is an independent subnet with its own gateway (`cidr`/`gateway`, optional `cidr6`/`gateway6`), and pools may come from unrelated address ranges. All gateways are addresses of the server's tun0. `Framed-Route` and `Framed-IPv6-Route` attributes add routes to the client. VPN traffic is routed **without NAT** to an upstream firewall (OPNsense in production), which enforces the policy. The container enforces only client isolation and protects its own Docker network. The container image is `debian:trixie-slim`. The host can be any Linux machine that runs Docker, so keep `README.md` host-agnostic and put host-specific setup in `docs/host-*.md` (for example [docs/host-ubuntu-26.04.md](docs/host-ubuntu-26.04.md)).
+One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP port (a dual-stack `udp6` listener). Users authenticate against FreeRADIUS with a username and password stored in MySQL. Each user is in one group (`radusergroup`), and the group's `radgroupreply` rows carry the pool and routes. The RADIUS reply attribute `Framed-Pool` names the user's pool, a row of the MySQL table `vpn_pools`, and FreeRADIUS (`sqlippool`) assigns the user's addresses from that pool out of `vpn_ippool` (`Framed-IP-Address`, `Framed-IPv6-Address`). OpenVPN reads the pool tables at startup, validates them, writes a snapshot for its hooks and fills `vpn_ippool`. Every pool is an independent subnet with its own gateway (`cidr`/`gateway`, optional `cidr6`/`gateway6`), and pools may come from unrelated address ranges. All gateways are addresses of the server's tun0. `Framed-Route` and `Framed-IPv6-Route` attributes add routes to the client. VPN traffic is routed **without NAT** to an upstream firewall (OPNsense in production), which enforces the policy. The container enforces only client isolation and protects its own Docker network. The container image is `debian:trixie-slim`. The host can be any Linux machine that runs Docker, so keep `README.md` host-agnostic and put host-specific setup in `docs/host-*.md` (for example [docs/host-ubuntu-26.04.md](docs/host-ubuntu-26.04.md)).
 
 ## Code map
 
-- `openvpn/scripts/vpnlib.py` holds all the shared logic: loading and validating `pools.json`, the lease store, the hand-off from auth to connect, and the RADIUS calls through `pyrad`. It also has a CLI (`check`, `server-args`, `write-settings`, `leases`) that `entrypoint.sh` uses.
+- `openvpn/scripts/vpnlib.py` holds all the shared logic: reading the pool tables from MySQL and filling `vpn_ippool` (`sync_pools`, through `pymysql`), validating pools (`parse_pools`) and loading the snapshot (`load_pools`), checking the addresses FreeRADIUS assigned (`assigned_addresses`), the local session registry, the hand-off from auth to connect, and the RADIUS calls through `pyrad`. It also has a CLI (`sync-pools`, `check`, `server-args`, `tun-addrs`, `write-settings`, `leases`) that `entrypoint.sh` and `tun-up.sh` use.
 - `openvpn/scripts/auth.py`, `connect.py` and `disconnect.py` are the OpenVPN hooks. Keep them thin and put the logic in `vpnlib.py`.
 - `openvpn/scripts/nft-gen.py` builds the nftables ruleset (client isolation and the deny list, no NAT).
-- `host/vpn-routes.sh` and `host/vpn-routes.service` set up the host-side routing: one return route per pool via the container on bridge `br-vpn`, optional policy routes to `UPLINK_GATEWAY` / `UPLINK_GATEWAY6`, and IPv6 forwarding. This is the only code that runs on the host.
-- `openvpn/entrypoint.sh` validates the config, writes `/run/openvpn/settings.json`, loads nftables, and execs `openvpn` with `--ifconfig` (and `--ifconfig-ipv6`) of the first pool (`vpnlib.py server-args`).
+- `host/vpn-routes.sh` and `host/vpn-routes.service` set up the host-side routing: one return route per pool via the container on bridge `br-vpn`, optional policy routes to `UPLINK_GATEWAY` / `UPLINK_GATEWAY6`, and IPv6 forwarding. It reads the pools from the snapshot `data/vpn/pools.json`. This is the only code that runs on the host.
+- `openvpn/entrypoint.sh` runs `vpnlib.py sync-pools` (waits for MySQL, validates the pool tables, writes the snapshot `/var/lib/vpn/pools.json` = host `data/vpn/pools.json`, fills `vpn_ippool` and frees every lease), writes `/run/openvpn/settings.json`, loads nftables, and execs `openvpn` with `--ifconfig` (and `--ifconfig-ipv6`) of the first pool (`vpnlib.py server-args`).
 - `openvpn/scripts/tun-up.sh` is OpenVPN's `--up` script (root, before the privilege drop). It adds every pool's gateway to tun0 (`vpnlib.py tun-addrs`).
 - `openvpn/server.conf` is the static OpenVPN config.
 - `openvpn/radius/dictionary` is the minimal RADIUS dictionary for `pyrad`. Any new attribute you use must be added here.
 - `freeradius/clients.conf` lists the RADIUS clients. `freeradius/sql` configures the stock `rlm_sql` module for MySQL; connection settings come from `SQL_*` env vars, and the stock queries come from the image's `queries.conf`.
+- `freeradius/sqlippool` defines two `rlm_sqlippool` instances (`sqlippool` for IPv4, `sqlippool6` for IPv6) on `vpn_ippool`; their queries are in `freeradius/ippool-queries.conf`. `freeradius/default` replaces the image's default site: `sql` + `pap`, address assignment in post-auth, and `sql` + both ippool instances in accounting.
 - `mysql/init/` is run by the bundled `mysql` service (compose profile `mysql`) on its first start only:
   - `01-schema.sql`: the vendored FreeRADIUS schema;
+  - `02-pools.sql`: `vpn_pools`, `vpn_pool_routes`, `vpn_settings`, `vpn_ippool` and the `vpn_leases` view (idempotent; also the migration for existing databases);
   - `02-vpn.sql`: the unique key, trigger and view;
-  - `03-grants.sh`: least privilege for FreeRADIUS' user;
-  - `04-sample-data.sh`: loads the sample users when `SQL_SAMPLE_DATA=true`.
+  - `03-grants.sh`: least privilege for FreeRADIUS' user and OpenVPN's user (`SQL_OPENVPN_USER`); safe to re-run;
+  - `04-sample-data.sh`: loads the sample pools and users when `SQL_SAMPLE_DATA=true`.
 
   The `.sh` files are *sourced* by the image's entrypoint, so they must not use `set -u` or `exit`.
 
@@ -29,11 +31,16 @@ One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP
 
 - **One group per user** (unique key `one_group_per_user` on `radusergroup.username`). FreeRADIUS stops at the first group without `Fall-Through`, so a second group would silently do nothing.
 - **Passwords are never stored in `radpostauth`.** The stock post-auth query writes `User-Password` into `pass`, and the `radpostauth_no_password` trigger blanks it. Keep the trigger, including on external databases.
-- **FreeRADIUS' database user is least-privilege:** read access to the user/group tables, write access only to `radacct` and `radpostauth`. Admin changes go through root or a separate admin account.
+- **FreeRADIUS' database user is least-privilege:** read access to the user/group tables, write access only to `radacct` and `radpostauth`, and `SELECT, UPDATE` on `vpn_ippool`. OpenVPN's user (`vpn_openvpn`) may only read the pool tables and maintain `vpn_ippool`. Admin changes go through root or a separate admin account.
 - **If SQL is down, logins are rejected** (fail-closed). `pool { start = 0 }` keeps FreeRADIUS starting while the database is unavailable.
 - **Schema changes need a migration.** `mysql/init/` runs only on an empty `data/mysql`, so a schema change must come with SQL for existing databases.
 
-- **`pools.json` is the single source of truth** for the subnets and gateways. Don't hard-code addresses in `server.conf` or in the scripts. `host/vpn-routes.sh` also reads the pools' `cidr`/`cidr6` from it.
+- **The pool tables in MySQL are the single source of truth** for the subnets and gateways. Don't hard-code addresses in `server.conf` or in the scripts. OpenVPN reads them only at startup (`sync-pools`), so pool changes need an openvpn restart, which also re-syncs `vpn_ippool` and frees every lease. Everything else reads the snapshot: the hooks, `tun-up.sh`, `nft-gen.py` and `host/vpn-routes.sh`.
+- **Hooks never talk to MySQL.** Only `entrypoint.sh` does (as root, with the `SQL_*` env). An invalid pool table stops the container (fail-closed); pools are validated in one place, `parse_pools`.
+- **Addresses come from FreeRADIUS** (`sqlippool` / `sqlippool6` on `vpn_ippool`), never from OpenVPN. `vpn_ippool` has one row per IPv4 client address (every host of `cidr` except the gateway) and, for IPv6 pools, as many random IPv6 addresses. `connect.py` still checks every assigned address against the pool (`assigned_addresses`): a missing or bad IPv4 address refuses the client; a missing or bad IPv6 address only drops IPv6, with a warning.
+- **A lease belongs to one connection:** `nas` = NAS-Identifier, `pool_key` = `User-Name/NAS-Port-Id`, where NAS-Port-Id is the client's real `ip:port` (`vpnlib.port_id`). auth, connect, disconnect and the refusal Stop in `connect.py` must all send the same NAS-Port-Id. `radtest.py` sends none, so FreeRADIUS leases nothing for it.
+- **Leases are kept alive by re-authentication.** The hourly TLS renegotiation re-runs auth, and `allocate_existing` renews the connection's live lease. `lease_duration` (7200 s) must stay above `reneg-sec` (3600 s), and `auth-gen-token` must not be enabled, or leases expire mid-session. Accounting Stop frees a lease; `connect.py` sends a Stop when it refuses a client after FreeRADIUS assigned addresses.
+- **Pools are /16 to /30** (`MAX_POOL_PREFIX`), because every address is a `vpn_ippool` row.
 - **No `server` or `ifconfig-pool` directive in `server.conf`.** Addresses come only from `client-connect`. A user without a valid pool must be refused (fail-closed). `server` would also add an `ifconfig-push` constraint that rejects addresses outside the `--ifconfig` subnet, which breaks every pool but the first.
 - **Every pool is its own subnet with its own gateway.**
   - There is no supernet; the removed top-level `supernet`/`gateway`/`supernet6`/`gateway6` keys are rejected.
@@ -45,17 +52,17 @@ One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP
   - nft rules match a set `{ pool, pool }`.
   - A pool that overlaps a `--deny` network (e.g. the Docker network) makes `nft-gen.py` fail, so the container refuses to start.
 - **`cidr6` must be /64 to /124** (an OpenVPN limit on tun devices, enforced in `load_pools`). The `--ifconfig-ipv6` "remote" is the first IPv6 pool's subnet-router anycast address, which is never allocated.
-- **Every user gets an IPv4 address; IPv6 is optional per pool** and allocated independently (random interface ID in a /64), never derived from the IPv4 address. If either family is exhausted, nothing is leased. IPv4-only `redirect_gateway` pools push `block-ipv6`, so IPv6 can't leak.
-- **Leases are keyed by the IPv4 VPN address,** and the IPv6 address is stored inside the lease. `disconnect.py` finds a lease through `ifconfig_pool_remote_ip`.
+- **Every user gets an IPv4 address; IPv6 is optional per pool** and chosen independently (random interface IDs in a /64, generated by `sync-pools`), never derived from the IPv4 address. An exhausted IPv4 pool rejects the login in FreeRADIUS' post-auth; IPv6 is not required (a pool has as many IPv6 as IPv4 rows). IPv4-only `redirect_gateway` pools, and clients that got no IPv6 address, get `block-ipv6` on full tunnel, so IPv6 can't leak.
+- **The local session registry is keyed by the IPv4 VPN address,** and the IPv6 address is stored inside the entry. `disconnect.py` finds a session through `ifconfig_pool_remote_ip`. `register` refuses an address that another local session already uses.
 - **The auth → connect hand-off is keyed by the client's real `ip_port`.** `auth.py` sees `untrusted_*` and `connect.py` sees `trusted_*`.
 - **The hooks run as `nobody` and don't inherit the container env.** They read settings from `/run/openvpn/settings.json`, never from env vars.
 - **Accounting failures must never block a login or logout.** Log them and carry on.
 - **`pyrad` is imported lazily** inside the RADIUS functions, so the tests run without it.
 - **Hook scripts log to stderr** through `vpnlib.log()`, which ends up in `docker compose logs openvpn`.
 - **Client isolation is absolute, for both families.** Clients never reach each other, neither through tun0 → tun0 nor hairpinned through the upstream network (traffic arriving from outside with a VPN source address, `ip saddr` or `ip6 saddr`). The drop rules must stay before the accept rules in `nft-gen.py`. Don't reintroduce exceptions such as `peers`.
-- **No NAT for VPN traffic.** The upstream firewall must see real client addresses, so don't add masquerading in the container or on the host. Per-group traffic policy belongs upstream. `load_pools` rejects the removed `allow`/`peers` keys on purpose.
+- **No NAT for VPN traffic.** The upstream firewall must see real client addresses, so don't add masquerading in the container or on the host. Per-group traffic policy belongs upstream.
 - **Split tunnel is the default** (`redirect_gateway` defaults to false). In split-tunnel pools, `build_client_config` adds a host route for every pushed resolver that the client's own pool subnet or another route doesn't already cover. Otherwise DNS would be unreachable or would bypass the VPN.
-- **Top-level `dns` / `domain` are defaults for every pool;** a pool's own key replaces them (`[]` / `null` = none). Top-level IPv6 resolvers are dropped for IPv4-only pools. `domain` is validated strictly (`_DOMAIN_RE`) because it ends up inside a pushed option string.
+- **`vpn_settings` `dns` / `domain` are defaults for every pool;** a pool's own column replaces them (NULL = inherit, `''` = none). Default IPv6 resolvers are dropped for IPv4-only pools. `domain` is validated strictly (`_DOMAIN_RE`) because it ends up inside a pushed option string.
 - **`Framed-Route` / `Framed-IPv6-Route` values never refuse a login.** Bad, default (`0.0.0.0/0`, `::/0`) and pool-overlapping routes (any pool) are skipped with a warning (`vpnlib.client_routes`), and so are IPv6 routes for IPv4-only pools.
 - **The Docker bridge is named `br-vpn` and the container's addresses are fixed (`172.30.0.10`, `fd00:172:30::10`).** `host/vpn-routes.sh` and `freeradius/clients.conf` (clients `openvpn` and `openvpn6`) depend on them.
 
@@ -67,9 +74,9 @@ docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
 ```
 
 - Use only the stdlib `unittest`. Don't add pytest or other test dependencies.
-- Changes to the allocation or lease logic need a test in `openvpn/tests/test_vpnlib.py`. The concurrency test runs only on Linux.
+- Changes to the pool sync (`plan_ippool`, `ipv6_addresses`, `sync_pools`), the address checks or the session registry need a test in `openvpn/tests/test_vpnlib.py`. `sync_pools` is tested against a fake DB-API connection, and the RADIUS packets against a fake `pyrad`. The concurrency test runs only on Linux.
 - Changes to the firewall need an assertion on the output of `nft-gen.build_ruleset()`, including the rule order.
-- `tests/e2e.sh` is the end-to-end test. Run it on the Docker host against a running stack with the sample users and pools. It needs the bundled database with `SQL_SAMPLE_DATA=true`. It covers RADIUS and MySQL (view, password-free login log, grants), IPv4 and IPv6 address assignment, isolation for both families, RADIUS routes, disconnect, accounting and IPv6 transport. Run it after any change to the hooks, `server.conf`, `pools.json` handling, the firewall or compose, and extend it when you add behaviour.
+- `tests/e2e.sh` is the end-to-end test. Run it on the Docker host against a running stack with the sample users and pools. It needs the bundled database with `SQL_SAMPLE_DATA=true`. It covers RADIUS and MySQL (view, password-free login log, grants), the pool snapshot and `vpn_ippool` contents, IPv4 and IPv6 address assignment, leases (held while connected, kept across a re-authentication, freed on disconnect), isolation for both families, RADIUS routes, disconnect, accounting and IPv6 transport. Run it after any change to the hooks, `server.conf`, the pool handling, the FreeRADIUS site or ippool queries, the firewall or compose, and extend it when you add behaviour.
 
 ## Operational pitfalls (learned on a real deployment)
 
@@ -86,12 +93,14 @@ docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
 - **OpenVPN rejects IPv6 netbits outside /64–/124** (`Options error: ifconfig-ipv6: /netbits must be between 64 and 124`), even in server mode. `load_pools` therefore restricts `cidr6` to that range.
 - **Containers on IPv4-only Docker networks have IPv6 disabled.** Test clients must run on a dual-stack network (`tests/e2e.sh` creates one), or the pushed IPv6 config fails.
 - **OpenVPN only configures one address per family on tun0.** Extra pool gateways come from the `--up` script, which must use `ip -6 addr ... nodad`. Without `nodad`, the IPv6 address is "tentative" for a moment and unusable.
-- **After adding or removing a pool, restart `vpn-routes` on the host.** `up` flushes all routes via the container first, so stale pool routes disappear.
+- **After adding or removing a pool, restart `openvpn`, then `vpn-routes` on the host.** OpenVPN rewrites the snapshot that `vpn-routes.sh` reads; `up` flushes all routes via the container first, so stale pool routes disappear.
+- **The FreeRADIUS 3.2 image's stock `radippool` is IPv4-only (`varchar(15)`) and keyed by `NAS-IP-Address` / `NAS-Port`,** which the hooks don't send. That's why the project has its own `vpn_ippool` table and queries.
+- **In unlang, `reject` inside `post-auth` turns the reply into an Access-Reject.** The site uses that for users without a pool and for full pools.
 - **Clients without `explicit-exit-notify` keep their lease** until the server's ping timeout (about 120 s). The generated profile includes it.
 
 ## Conventions
 
-- Python 3 stdlib plus `pyrad` only. Shell scripts are POSIX `sh` (`#!/bin/sh`, `set -eu`), not bash.
+- Python 3 stdlib plus `pyrad` and `pymysql` (with `cryptography` for MySQL 8's `caching_sha2_password`) only, both from Debian packages and imported lazily. Shell scripts are POSIX `sh` (`#!/bin/sh`, `set -eu`), not bash.
 - Every Python function, method and class has a docstring that says what it does and why. Non-obvious choices get an inline comment. Each hook script's module docstring lists the OpenVPN inputs and outputs it relies on.
 - Use LF line endings (`.gitattributes`). The Dockerfile also strips CR, but don't depend on that.
 - Secrets live only in `.env`, which is git-ignored, as are `data/` (PKI) and `*.ovpn`. Never commit them or put them in logs.

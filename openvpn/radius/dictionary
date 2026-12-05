@@ -25,6 +25,7 @@ ATTRIBUTE	Acct-Output-Gigawords	53	integer
 ATTRIBUTE	Acct-Interim-Interval	85	integer
 ATTRIBUTE	Message-Authenticator	80	octets
 ATTRIBUTE	NAS-Port-Type		61	integer
+ATTRIBUTE	NAS-Port-Id		87	string
 ATTRIBUTE	Framed-Pool		88	string
 ATTRIBUTE	Framed-IPv6-Route	99	string
 ATTRIBUTE	Framed-IPv6-Address	168	ipv6addr

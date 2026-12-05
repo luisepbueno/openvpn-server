@@ -4,26 +4,32 @@
 The hook scripts (auth.py, connect.py, disconnect.py) are deliberately thin;
 all real logic lives here so it can be unit-tested without OpenVPN or RADIUS:
 
-- pools.json loading/validation
-- IP lease store (JSON file guarded by an flock, keyed by the VPN IPv4
-  address; the session's IPv6 address is stored in the same lease)
+- pool definitions: read from MySQL at startup (sync-pools), validated and
+  saved as a snapshot (pools.json) that the hooks read
+- the address pool table vpn_ippool, from which FreeRADIUS (sqlippool)
+  assigns every client's addresses
+- session registry (JSON file guarded by an flock, keyed by the VPN IPv4
+  address; the session's IPv6 address is stored in the same entry)
 - hand-off of RADIUS reply attributes from auth -> client-connect
 - RADIUS authentication / accounting (pyrad, imported lazily)
 
 Login flow and where each piece is used:
 
-    auth.py        authenticate()  -> save_session()
-    connect.py     pop_session()   -> resolve_pool() -> allocate()
-                   -> build_client_config() -> accounting("Start")
-    disconnect.py  release()       -> accounting("Stop")
+    auth.py        authenticate()  -> save_session()   (FreeRADIUS assigns
+                                                         the addresses here)
+    connect.py     pop_session()   -> resolve_pool() -> assigned_addresses()
+                   -> register() -> build_client_config() -> accounting("Start")
+    disconnect.py  release()       -> accounting("Stop")  (frees the addresses)
 
 CLI (used by entrypoint.sh and for troubleshooting):
-    vpnlib.py check            validate pools.json
+    vpnlib.py sync-pools       read the pools from MySQL, validate them, write
+                               the snapshot and fill vpn_ippool (needs SQL_* env)
+    vpnlib.py check            validate the snapshot
     vpnlib.py server-args      print "<gateway> <netmask> [<gateway6>/<len> <remote6>]"
                                of the first (IPv6) pool for --ifconfig / --ifconfig-ipv6
     vpnlib.py tun-addrs        print "<4|6> <gateway>/<len>" for every pool (tun-up.sh)
     vpnlib.py write-settings   write RADIUS settings from env to settings.json
-    vpnlib.py leases           print the current IP leases
+    vpnlib.py leases           print the current sessions (local registry)
 """
 import contextlib
 import fcntl
@@ -38,7 +44,9 @@ import time
 # Paths can be overridden through the environment so the unit tests can point
 # everything at a temporary directory. Note: OpenVPN does not pass the
 # container environment to hook scripts, so in production the defaults apply.
-POOLS_FILE = os.environ.get("VPN_POOLS_FILE", "/etc/openvpn/pools.json")
+# POOLS_FILE is the snapshot of the pool tables written by sync-pools; it is
+# on a bind mount (data/vpn/) so the host's vpn-routes.sh can read it too.
+POOLS_FILE = os.environ.get("VPN_POOLS_FILE", "/var/lib/vpn/pools.json")
 RUN_DIR = os.environ.get("VPN_RUN_DIR", "/run/openvpn")
 DICTIONARY = os.environ.get("VPN_RADIUS_DICT", "/etc/openvpn/radius/dictionary")
 
@@ -47,12 +55,17 @@ DICTIONARY = os.environ.get("VPN_RADIUS_DICT", "/etc/openvpn/radius/dictionary")
 SESSION_MAX_AGE = 300
 
 
+# Largest IPv4 pool: sync-pools creates one vpn_ippool row per address (and
+# as many IPv6 rows), so a /16 (65534 hosts) is the practical limit.
+MAX_POOL_PREFIX = 16
+
+
 class ConfigError(Exception):
-    """pools.json or the RADIUS settings are missing or invalid."""
+    """The pool definitions or the RADIUS / SQL settings are missing or invalid."""
 
 
-class PoolExhausted(Exception):
-    """Every address in the requested pool is already leased."""
+class AddressConflict(Exception):
+    """An address FreeRADIUS assigned is already used by another local session."""
 
 
 def log(script, msg):
@@ -114,7 +127,29 @@ def _parse_domain(value, what):
 
 
 def load_pools(path=None):
-    """Load and validate pools.json; return the parsed configuration.
+    """Load and validate the pool snapshot written by sync-pools.
+
+    The snapshot has the raw format parse_pools() takes; it is validated
+    again on every load, so a hand-edited or stale file can't slip through.
+    Raises ConfigError when the file is missing or invalid.
+    """
+    path = path or POOLS_FILE
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ConfigError(f"cannot read {path}: {e} (OpenVPN writes it at startup from MySQL)")
+    return parse_pools(raw)
+
+
+def parse_pools(raw):
+    """Validate raw pool definitions; return the parsed configuration.
+
+    raw is what pools_from_rows() builds from the MySQL pool tables:
+        {"dns": [...], "domain": str | None,
+         "pools": {name: {"cidr", "gateway", "cidr6", "gateway6",
+                          "redirect_gateway", "push_routes", "dns", "domain"}}}
+    Every key except "cidr" is optional.
 
     Every pool is its own subnet with its own gateway: the gateway is an
     address of the server's tun0 inside that subnet, and clients of the pool
@@ -125,8 +160,9 @@ def load_pools(path=None):
     overlapping or unreachable addresses. Checks performed:
       - pool names are simple identifiers (they are used as RADIUS values
         and in log text)
-      - cidr is an IPv4 network of at least a /30; gateway (default: its
-        first host) is a host address inside it
+      - cidr is an IPv4 network from /16 (MAX_POOL_PREFIX: every address
+        becomes a vpn_ippool row) to /30; gateway (default: its first host)
+        is a host address inside it
       - cidr6 (optional; pools without it are IPv4-only) is an IPv6 network
         from /64 to /124, OpenVPN's limits on a tun device; gateway6
         (default: its first address after the subnet-router anycast) lies
@@ -140,37 +176,22 @@ def load_pools(path=None):
         pool's own "dns" / "domain" key replaces them (an empty list or null
         means none). Top-level IPv6 resolvers are left out for IPv4-only
         pools, which could not reach them.
-      - default_pool refers to a defined pool
-      - the removed keys are not used: top-level supernet/gateway/supernet6/
-        gateway6 (replaced by per-pool cidr/gateway) and per-pool
-        "allow"/"peers" (traffic policy belongs upstream)
 
     Traffic policy is enforced by the upstream firewall (OPNsense), which sees
     the clients' real addresses because VPN traffic is routed, not NATed.
 
     Returns a dict:
-        {"default_pool": str | None,
-         "pools": {name: {"network", "gateway", "network6", "gateway6",
+        {"pools": {name: {"network", "gateway", "network6", "gateway6",
                           "push_routes", "push_routes6", "dns", "dns6",
                           "domain", "redirect_gateway"}}}
-    Pools keep their order from the file: the first one (and the first one
-    with IPv6) is configured on tun0 through OpenVPN's --ifconfig /
-    --ifconfig-ipv6, the others are added by tun-up.sh (see server-args and
-    tun-addrs).
+    Pools keep their order: the first one (and the first one with IPv6) is
+    configured on tun0 through OpenVPN's --ifconfig / --ifconfig-ipv6, the
+    others are added by tun-up.sh (see server-args and tun-addrs).
 
     Raises ConfigError with a human-readable message on any problem.
     """
-    path = path or POOLS_FILE
-    try:
-        with open(path) as f:
-            raw = json.load(f)
-    except (OSError, ValueError) as e:
-        raise ConfigError(f"cannot read {path}: {e}")
-
-    for removed in ("supernet", "gateway", "supernet6", "gateway6"):
-        if removed in raw:
-            raise ConfigError(f"top-level {removed!r} is no longer supported: every pool has its "
-                              f"own cidr/gateway (and cidr6/gateway6); remove the key")
+    if not isinstance(raw, dict):
+        raise ConfigError("pool definitions must be an object")
 
     # Resolvers and search domain pushed to every pool that doesn't set its own.
     default_dns, default_dns6 = _parse_dns(raw.get("dns", []), "dns")
@@ -180,17 +201,15 @@ def load_pools(path=None):
     for name, p in (raw.get("pools") or {}).items():
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
             raise ConfigError(f"invalid pool name {name!r}")
-        for removed in ("allow", "peers"):
-            if removed in p:
-                raise ConfigError(f"pool {name}: {removed!r} is no longer supported; traffic "
-                                  f"policy belongs on the upstream firewall (remove the key)")
 
-        if "cidr" not in p:
+        if not p.get("cidr"):
             raise ConfigError(f"pool {name}: invalid cidr: missing")
         net = _network(p["cidr"], 4, f"pool {name}: invalid cidr")
-        # A gateway plus at least one client: /30 or larger.
+        # A gateway plus at least one client: /30 or smaller prefix.
         if net.prefixlen > 30:
             raise ConfigError(f"pool {name}: {net} is too small (at most /30)")
+        if net.prefixlen < MAX_POOL_PREFIX:
+            raise ConfigError(f"pool {name}: {net} is too large (at least /{MAX_POOL_PREFIX})")
         try:
             gateway = ipaddress.IPv4Address(p.get("gateway") or next(net.hosts()))
         except ValueError as e:
@@ -222,7 +241,7 @@ def load_pools(path=None):
         # Routes and DNS servers may mix IPv4 and IPv6 entries.
         routes, routes6 = [], []
         try:
-            for c in p.get("push_routes", []):
+            for c in p.get("push_routes") or []:
                 r = ipaddress.ip_network(c)
                 (routes if r.version == 4 else routes6).append(r)
         except ValueError as e:
@@ -253,13 +272,9 @@ def load_pools(path=None):
         }
 
     if not pools:
-        raise ConfigError("no pools defined")
+        raise ConfigError("no pools defined (table vpn_pools is empty)")
 
-    default = raw.get("default_pool")
-    if default is not None and default not in pools:
-        raise ConfigError(f"default_pool {default!r} is not a defined pool")
-
-    return {"default_pool": default, "pools": pools}
+    return {"pools": pools}
 
 
 def pool_networks(cfg, version):
@@ -289,16 +304,58 @@ def tun_addresses(cfg):
 
 
 def resolve_pool(cfg, framed_pool):
-    """Map a RADIUS Framed-Pool value to the pool name to allocate from.
+    """Map a RADIUS Framed-Pool value to a defined pool name, or None.
 
-    Returns framed_pool if it names a defined pool; otherwise falls back to
-    cfg["default_pool"], which may be None. None means "refuse the client"
-    (fail-closed: users without a valid group never get an address).
-    The same pool supplies both the IPv4 and (if configured) IPv6 address.
+    None means "refuse the client" (fail-closed: users without a group, or
+    whose group names an unknown pool, never get on the network).
     """
     if framed_pool and framed_pool in cfg["pools"]:
         return framed_pool
-    return cfg["default_pool"]
+    return None
+
+
+def assigned_addresses(cfg, pool_name, attrs, warn=None):
+    """Check the addresses FreeRADIUS assigned; return (ipv4, ipv6_or_None).
+
+    FreeRADIUS (sqlippool) puts them into the Access-Accept as
+    Framed-IP-Address and Framed-IPv6-Address. They are checked against the
+    snapshot, so a vpn_ippool that is out of step with the pool table can
+    never put a client outside its pool or onto a gateway:
+      - IPv4 is mandatory: missing, or not a host address of the pool other
+        than its gateway, raises ConfigError (the caller refuses the client);
+      - IPv6 is optional: it is dropped, with a warning, when the pool has
+        no cidr6 or the address is not usable in it. The client then
+        continues IPv4-only (and full-tunnel pools push block-ipv6).
+    """
+    pool = cfg["pools"][pool_name]
+    value = first(attrs.get("Framed-IP-Address"))
+    if not value:
+        raise ConfigError(f"no Framed-IP-Address from RADIUS (pool {pool_name} exhausted "
+                          f"or vpn_ippool not filled)")
+    try:
+        ip = ipaddress.IPv4Address(value)
+    except ValueError:
+        raise ConfigError(f"invalid Framed-IP-Address {value!r}")
+    net = pool["network"]
+    if ip not in net or ip in (net.network_address, net.broadcast_address, pool["gateway"]):
+        raise ConfigError(f"Framed-IP-Address {ip} is not a client address of pool {pool_name} ({net})")
+
+    ip6 = None
+    value6 = first(attrs.get("Framed-IPv6-Address"))
+    net6 = pool["network6"]
+    if net6 is not None and not value6:
+        if warn:
+            warn(f"no Framed-IPv6-Address from RADIUS for pool {pool_name}: IPv4 only")
+    elif value6:
+        try:
+            ip6 = ipaddress.IPv6Address(value6)
+        except ValueError:
+            ip6 = None
+        if net6 is None or ip6 is None or ip6 not in net6 or ip6 in (net6.network_address, pool["gateway6"]):
+            if warn:
+                warn(f"ignoring Framed-IPv6-Address {value6!r}: not a client address of pool {pool_name}")
+            ip6 = None
+    return str(ip), (str(ip6) if ip6 else None)
 
 
 def parse_framed_route(value, version=4):
@@ -358,7 +415,7 @@ def client_routes(cfg, pool_name, attrs, warn=None):
                 if version == 6 and pool["network6"] is None:
                     reason = "the pool has no IPv6 (cidr6)"
                 elif net.prefixlen == 0:
-                    reason = "default route; use redirect_gateway in pools.json instead"
+                    reason = "default route; set the pool's redirect_gateway instead"
                 elif any(net.overlaps(v) for v in vpn_nets):
                     reason = "overlaps a VPN pool"
                 else:
@@ -453,19 +510,23 @@ def first(values):
 
 
 # --------------------------------------------------------------------------
-# Lease store: {"10.8.1.1": {"pool": ..., "ipv6": "2001:db8:8:1::a3f1", ...}}
+# Session registry: {"10.8.1.7": {"pool": ..., "ipv6": "2001:db8:8:1::a3f1", ...}}
+#
+# FreeRADIUS assigns the addresses (vpn_ippool); this local registry only
+# remembers the sessions of this server: disconnect.py needs the username,
+# Acct-Session-Id and NAS-Port-Id of a session to send its Accounting-Stop,
+# and register() refuses an address that is already in use here.
 #
 # One JSON file shared by all hook invocations. OpenVPN may run several hook
 # scripts at nearly the same time, so every read-modify-write happens under an
-# exclusive flock on a separate lock file. Each session has one lease, keyed
-# by its IPv4 address; its IPv6 address (if any) is stored inside it, so a
-# disconnect always frees both.
+# exclusive flock on a separate lock file. Each session has one entry, keyed
+# by its IPv4 address; its IPv6 address (if any) is stored inside it.
 # --------------------------------------------------------------------------
 @contextlib.contextmanager
 def _leases(run_dir=None):
-    """Context manager giving exclusive, read-modify-write access to the leases.
+    """Context manager giving exclusive, read-modify-write access to the registry.
 
-    Yields the lease dict (VPN IPv4 address -> lease metadata). On normal exit
+    Yields the dict (VPN IPv4 address -> session metadata). On normal exit
     of the `with` block the dict is written back atomically (temp file +
     rename, so a crash never leaves a half-written file). If the block
     raises, nothing is written, so a failed operation leaves the store
@@ -488,72 +549,34 @@ def _leases(run_dir=None):
         os.replace(tmp, path)
 
 
-# Prefixes with at most this many addresses are scanned in order; larger ones
-# (e.g. a /64) get random addresses.
-_SEQUENTIAL_LIMIT = 4096
+def register(pool_name, ip, ip6, meta, run_dir=None):
+    """Record a new session that uses ip (and ip6, or None).
 
-
-def _pick_ipv6(net, used):
-    """Choose a free IPv6 address in net, independently of the IPv4 address.
-
-    Large prefixes (a /64 has 2^64 addresses) get a random interface ID, so
-    addresses are unique per session and not guessable. Small prefixes are
-    scanned in order. Never returns the subnet-router anycast address (the
-    prefix's first address) or the reserved anycast range at the top of the
-    prefix (RFC 2526, last 128 addresses). Returns None when nothing is free.
+    meta (username, session id, NAS-Port-Id, ...) is stored with it so
+    disconnect.py can send accounting for it later.
+    Raises AddressConflict when another session here already uses either
+    address. That can only happen when vpn_ippool handed out an address
+    that is still in use (e.g. a lease expired during a session); refusing
+    is safer than putting two clients on one address.
     """
-    size = net.num_addresses
-    if size > _SEQUENTIAL_LIMIT:
-        for _ in range(100):  # collisions are practically impossible
-            candidate = str(net.network_address + 1 + secrets.randbelow(size - 129))
-            if candidate not in used:
-                return candidate
-        return None
-    last = size - 129 if size > 256 else size - 1
-    for offset in range(1, last + 1):
-        candidate = str(net.network_address + offset)
-        if candidate not in used:
-            return candidate
-    return None
-
-
-def allocate(cfg, pool_name, meta, run_dir=None):
-    """Lease addresses for a new session and return (ipv4, ipv6_or_None).
-
-    IPv4: the lowest free address of the pool, never the pool's gateway (the
-    network and broadcast addresses are skipped by ipaddress.hosts()).
-    IPv6: only for pools with a cidr6, chosen independently by _pick_ipv6,
-    never the pool's gateway6.
-    meta (username, session id, ...) is stored with the lease so disconnect.py
-    can send accounting for it later.
-    Raises PoolExhausted when either family has no free address left; then
-    nothing is leased.
-    """
-    pool = cfg["pools"][pool_name]
-    net, net6 = pool["network"], pool["network6"]
     with _leases(run_dir) as leases:
-        gw = str(pool["gateway"])
-        ip = next((str(h) for h in net.hosts() if str(h) not in leases and str(h) != gw), None)
-        if ip is None:
-            raise PoolExhausted(f"pool {pool_name} ({net}) has no free addresses")
-        ip6 = None
-        if net6 is not None:
-            used6 = {l.get("ipv6") for l in leases.values()} | {str(pool["gateway6"])}
-            ip6 = _pick_ipv6(net6, used6)
-            if ip6 is None:
-                raise PoolExhausted(f"pool {pool_name} ({net6}) has no free IPv6 addresses")
+        if ip in leases:
+            raise AddressConflict(f"{ip} is already used by {leases[ip].get('username')!r}")
+        if ip6:
+            other = next((l for l in leases.values() if l.get("ipv6") == ip6), None)
+            if other is not None:
+                raise AddressConflict(f"{ip6} is already used by {other.get('username')!r}")
         leases[ip] = {"pool": pool_name, "ipv6": ip6, **meta}
-        return ip, ip6
 
 
 def release(ip, run_dir=None):
-    """Free the lease for a VPN IP. Returns its metadata, or None if not leased."""
+    """Forget the session using a VPN IP. Returns its metadata, or None if unknown."""
     with _leases(run_dir) as leases:
         return leases.pop(ip, None)
 
 
 def list_leases(run_dir=None):
-    """Return a snapshot copy of all current leases (for the CLI and tests)."""
+    """Return a snapshot copy of all current sessions (for the CLI and tests)."""
     with _leases(run_dir) as leases:
         return dict(leases)
 
@@ -577,6 +600,24 @@ def session_key(env, prefix):
     port = env.get(f"{prefix}_port") or ""
     key = f"{ip}_{port}"
     return re.sub(r"[^A-Za-z0-9_.-]", "-", key)
+
+
+def port_id(env, prefix):
+    """The client's real "ip:port" ("[ip6]:port" for IPv6), sent as NAS-Port-Id.
+
+    It identifies one connection for its whole life: OpenVPN keys its client
+    instances by it, and it stays the same across the hourly TLS
+    renegotiations. FreeRADIUS uses User-Name + NAS-Port-Id as the lease key
+    (pool_key) in vpn_ippool, so every re-authentication renews the same
+    addresses, and Accounting-Stop (which carries it too) frees them.
+    prefix is "untrusted" (auth) or "trusted" (connect / disconnect).
+    """
+    port = env.get(f"{prefix}_port") or ""
+    if env.get(f"{prefix}_ip"):
+        return f"{env[f'{prefix}_ip']}:{port}"
+    if env.get(f"{prefix}_ip6"):
+        return f"[{env[f'{prefix}_ip6']}]:{port}"
+    return ""
 
 
 def _session_path(key, run_dir=None):
@@ -701,11 +742,14 @@ def _add_msg_auth(settings, pkt):
         pkt.add_message_authenticator()
 
 
-def authenticate(settings, username, password, calling_station=None):
+def authenticate(settings, username, password, calling_station=None, nas_port_id=None):
     """Send an Access-Request (PAP) and return (accepted, attrs).
 
     calling_station is the client's public IP, sent as Calling-Station-Id so
     RADIUS policies and logs can see where the login came from.
+    nas_port_id is the connection's port_id(). FreeRADIUS only assigns
+    addresses (Framed-IP-Address / Framed-IPv6-Address in the reply) when it
+    is present, because it keys the lease; radtest.py leaves it out.
 
     attrs maps each reply attribute name to a list of values. Octet values
     (e.g. Class) are hex strings so the dict is JSON-serialisable for the
@@ -726,6 +770,8 @@ def authenticate(settings, username, password, calling_station=None):
     req["Service-Type"] = "Framed-User"
     if calling_station:
         req["Calling-Station-Id"] = calling_station
+    if nas_port_id:
+        req["NAS-Port-Id"] = nas_port_id
     _add_msg_auth(settings, req)
 
     reply = c.SendPacket(req)
@@ -738,11 +784,17 @@ def authenticate(settings, username, password, calling_station=None):
 
 
 def accounting(settings, status, username, session_id, framed_ip=None,
-               calling_station=None, class_hex=(), stats=None, framed_ip6=None):
+               calling_station=None, class_hex=(), stats=None, framed_ip6=None,
+               nas_port_id=None):
     """Send an Accounting-Request.
 
-    status      'Start' (from connect.py) or 'Stop' (from disconnect.py)
+    status      'Start' (from connect.py) or 'Stop' (from disconnect.py, or
+                from connect.py when it refuses a client after FreeRADIUS
+                assigned it addresses)
     session_id  Acct-Session-Id; Start and Stop of one session must match
+    nas_port_id the connection's port_id(), as sent in the Access-Request:
+                FreeRADIUS finds the session's vpn_ippool leases by it
+                (Start renews them, Stop frees them)
     framed_ip   VPN IPv4 address assigned to the client
     framed_ip6  VPN IPv6 address, if any (Framed-IPv6-Address, RFC 6911)
     class_hex   Class values from the Access-Accept (hex); RFC 2865 says
@@ -766,6 +818,8 @@ def accounting(settings, status, username, session_id, framed_ip=None,
         req["Framed-IPv6-Address"] = framed_ip6
     if calling_station:
         req["Calling-Station-Id"] = calling_station
+    if nas_port_id:
+        req["NAS-Port-Id"] = nas_port_id
     for h in class_hex:
         req.AddAttribute("Class", bytes.fromhex(h))
     if stats:
@@ -784,6 +838,227 @@ def accounting(settings, status, username, session_id, framed_ip=None,
 
 
 # --------------------------------------------------------------------------
+# Pools in MySQL
+#
+# The pool definitions live in the tables vpn_pools, vpn_pool_routes and
+# vpn_settings (mysql/init/02-pools.sql). At startup, entrypoint.sh runs
+# `vpnlib.py sync-pools` (as root, with the SQL_* environment):
+#   1. read the tables and validate them with parse_pools();
+#   2. write the snapshot POOLS_FILE that the hooks, tun-up.sh, nft-gen.py
+#      and the host's vpn-routes.sh read (none of them talk to MySQL);
+#   3. fill vpn_ippool, the table FreeRADIUS (sqlippool) assigns addresses
+#      from: one row per IPv4 client address, and as many random IPv6
+#      addresses for dual-stack pools; then mark every row free, because no
+#      session survives an OpenVPN restart.
+# pymysql is imported lazily, like pyrad, so the tests run without it.
+# --------------------------------------------------------------------------
+def pools_from_rows(setting_rows, pool_rows, route_rows):
+    """Build the raw pool definitions (parse_pools' input) from table rows.
+
+    setting_rows  (name, value) from vpn_settings: "dns" (space-separated
+                  resolvers) and "domain", the defaults for every pool
+    pool_rows     dicts from vpn_pools, in the order to use
+    route_rows    (pool_name, prefix) from vpn_pool_routes
+    NULL dns / domain columns inherit the defaults; an empty string means
+    none. Raises ConfigError for unknown settings, so a typo isn't ignored.
+    """
+    raw = {"pools": {}}
+    for name, value in setting_rows:
+        if name == "dns":
+            raw["dns"] = (value or "").split()
+        elif name == "domain":
+            raw["domain"] = value or None
+        else:
+            raise ConfigError(f"vpn_settings: unknown setting {name!r} (known: dns, domain)")
+    for row in pool_rows:
+        p = {"cidr": row["cidr"], "push_routes": []}
+        for key in ("gateway", "cidr6", "gateway6"):
+            if row.get(key):
+                p[key] = row[key]
+        if row.get("redirect_gateway"):
+            p["redirect_gateway"] = True
+        if row.get("dns") is not None:
+            p["dns"] = row["dns"].split()
+        if row.get("domain") is not None:
+            p["domain"] = row["domain"] or None
+        raw["pools"][row["name"]] = p
+    for pool_name, prefix in route_rows:
+        # The foreign key guarantees the pool exists.
+        raw["pools"][pool_name]["push_routes"].append(prefix)
+    return raw
+
+
+# IPv6 prefixes with at most this many addresses are filled in order; larger
+# ones (e.g. a /64) get random addresses.
+_SEQUENTIAL_LIMIT = 4096
+
+
+def ipv6_addresses(net6, gateway6, count, taken=()):
+    """Return up to count new client addresses in net6, as strings.
+
+    Large prefixes (a /64 has 2^64 addresses) get random interface IDs, so
+    addresses are not guessable and not derived from the IPv4 address. Small
+    prefixes are filled in order. Never returns the subnet-router anycast
+    address (the prefix's first address), the reserved anycast range at the
+    top of the prefix (RFC 2526, last 128 addresses), gateway6, or anything
+    in taken. A small prefix may yield fewer than count addresses.
+    """
+    taken = set(taken) | {str(gateway6)}
+    size = net6.num_addresses
+    result = []
+    if size > _SEQUENTIAL_LIMIT:
+        while len(result) < count:
+            candidate = str(net6.network_address + 1 + secrets.randbelow(size - 129))
+            if candidate not in taken:   # collisions are practically impossible
+                taken.add(candidate)
+                result.append(candidate)
+        return result
+    last = size - 129 if size > 256 else size - 1
+    for offset in range(1, last + 1):
+        if len(result) >= count:
+            break
+        candidate = str(net6.network_address + offset)
+        if candidate not in taken:
+            result.append(candidate)
+    return result
+
+
+def plan_ippool(cfg, rows):
+    """Work out how vpn_ippool must change to match the pools.
+
+    rows are the table's current (id, pool_name, family, address) tuples.
+    Returns (delete_ids, inserts), inserts being (pool_name, family, address):
+      - IPv4: exactly the pool's host addresses, minus its gateway;
+      - IPv6 (pools with a cidr6): as many addresses as the pool has IPv4
+        rows (every client needs an IPv4 address, so more could never be
+        used); existing valid rows are kept, missing ones are random;
+      - rows of removed pools, removed families, addresses outside the pool
+        or on a gateway, and extra IPv6 rows are deleted.
+    """
+    wanted4 = {}
+    for name, p in cfg["pools"].items():
+        wanted4[name] = [str(h) for h in p["network"].hosts() if h != p["gateway"]]
+    keep4 = {name: set() for name in cfg["pools"]}
+    keep6 = {name: [] for name in cfg["pools"]}
+    delete = []
+    for row_id, pool_name, family, address in rows:
+        p = cfg["pools"].get(pool_name)
+        ok = False
+        if p is not None and int(family) == 4:
+            ok = address in wanted4[pool_name] and address not in keep4[pool_name]
+            if ok:
+                keep4[pool_name].add(address)
+        elif p is not None and int(family) == 6 and p["network6"] is not None:
+            try:
+                a = ipaddress.IPv6Address(address)
+            except ValueError:
+                a = None
+            ok = (a is not None and a in p["network6"]
+                  and a not in (p["network6"].network_address, p["gateway6"])
+                  and len(keep6[pool_name]) < len(wanted4[pool_name]))
+            if ok:
+                keep6[pool_name].append(address)
+        if not ok:
+            delete.append(row_id)
+    inserts = []
+    for name, p in cfg["pools"].items():
+        inserts += [(name, 4, a) for a in wanted4[name] if a not in keep4[name]]
+        if p["network6"] is not None:
+            missing = len(wanted4[name]) - len(keep6[name])
+            if missing > 0:
+                inserts += [(name, 6, a) for a in
+                            ipv6_addresses(p["network6"], p["gateway6"], missing, keep6[name])]
+    return delete, inserts
+
+
+def sql_connect(env, wait=None):
+    """Connect to the pool database with the SQL_* settings from env.
+
+    SQL_HOST (default mysql), SQL_PORT (3306), SQL_DATABASE (radius),
+    SQL_OPENVPN_USER (vpn_openvpn) and SQL_OPENVPN_PASSWORD (required).
+    Retries for up to `wait` seconds (SQL_WAIT, default 60) while the server
+    is unreachable, e.g. still starting; then raises ConfigError, and the
+    container exits so Docker restarts it.
+    """
+    import pymysql
+
+    password = env.get("SQL_OPENVPN_PASSWORD")
+    if not password:
+        raise ConfigError("SQL_OPENVPN_PASSWORD is not set")
+    wait = int(env.get("SQL_WAIT", "60")) if wait is None else wait
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            return pymysql.connect(
+                host=env.get("SQL_HOST", "mysql"), port=int(env.get("SQL_PORT", "3306")),
+                user=env.get("SQL_OPENVPN_USER", "vpn_openvpn"), password=password,
+                database=env.get("SQL_DATABASE", "radius"), connect_timeout=5, autocommit=False)
+        except pymysql.err.OperationalError as e:
+            if time.monotonic() >= deadline:
+                raise ConfigError(f"cannot connect to MySQL: {e}")
+            print(f"sync-pools: waiting for MySQL: {e}", file=sys.stderr, flush=True)
+            time.sleep(3)
+
+
+def write_snapshot(raw, path=None):
+    """Write the validated raw pool definitions to the snapshot file.
+
+    Atomic (temp file + rename) and world-readable (0644): the hooks run as
+    nobody, and the host's vpn-routes.sh reads it too. It holds no secrets.
+    """
+    path = path or POOLS_FILE
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "w") as f:
+        json.dump(raw, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def sync_pools(conn, path=None):
+    """Read and validate the pool tables, write the snapshot, fill vpn_ippool.
+
+    Runs in one transaction: either vpn_ippool matches the new pools and
+    every address is free, or nothing changes. Returns the parsed config and
+    a summary {"deleted", "inserted", "rows"}. Raises ConfigError (nothing
+    written) if the pool tables are invalid.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT name, value FROM vpn_settings ORDER BY name")
+        setting_rows = cur.fetchall()
+        cur.execute("SELECT name, cidr, gateway, cidr6, gateway6, redirect_gateway, dns, domain "
+                    "FROM vpn_pools ORDER BY name")
+        cols = [d[0] for d in cur.description]
+        pool_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        cur.execute("SELECT pool_name, prefix FROM vpn_pool_routes ORDER BY id")
+        route_rows = cur.fetchall()
+        raw = pools_from_rows(setting_rows, pool_rows, route_rows)
+        cfg = parse_pools(raw)
+
+        cur.execute("SELECT id, pool_name, family, address FROM vpn_ippool FOR UPDATE")
+        rows = cur.fetchall()
+        delete, inserts = plan_ippool(cfg, rows)
+        for i in range(0, len(delete), 1000):
+            chunk = delete[i:i + 1000]
+            cur.execute("DELETE FROM vpn_ippool WHERE id IN (%s)" % ",".join(["%s"] * len(chunk)), chunk)
+        for i in range(0, len(inserts), 1000):
+            cur.executemany("INSERT INTO vpn_ippool (pool_name, family, address) VALUES (%s, %s, %s)",
+                            inserts[i:i + 1000])
+        # No session survives an OpenVPN restart: every address is free. One
+        # second in the past, because sqlippool takes rows with
+        # expiry_time < NOW().
+        cur.execute("UPDATE vpn_ippool SET nas = '', pool_key = '', username = '', "
+                    "expiry_time = NOW() - INTERVAL 1 SECOND")
+        cur.execute("SELECT COUNT(*) FROM vpn_ippool")
+        total = cur.fetchone()[0]
+    write_snapshot(raw, path)
+    conn.commit()
+    return cfg, {"deleted": len(delete), "inserted": len(inserts), "rows": total}
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 def main(argv):
@@ -793,14 +1068,21 @@ def main(argv):
     """
     cmd = argv[1] if len(argv) > 1 else ""
     try:
-        if cmd == "check":
+        if cmd == "sync-pools":
+            conn = sql_connect(os.environ)
+            try:
+                cfg, stats = sync_pools(conn)
+            finally:
+                conn.close()
+            print(f"sync-pools: {len(cfg['pools'])} pools -> {POOLS_FILE}; vpn_ippool: "
+                  f"{stats['rows']} addresses ({stats['inserted']} added, {stats['deleted']} removed), all free")
+        elif cmd == "check":
             cfg = load_pools()
             for name, p in cfg["pools"].items():
                 print(f"pool {name}: {p['network']} gw {p['gateway']}"
                       + (f", {p['network6']} gw {p['gateway6']}" if p["network6"] else "")
                       + (", full tunnel" if p["redirect_gateway"] else ", split tunnel")
                       + f", dns {' '.join(p['dns'] + p['dns6']) or '-'}, domain {p['domain'] or '-'}")
-            print(f"default_pool={cfg['default_pool']}")
         elif cmd == "server-args":
             # "<gw> <netmask>" of the first pool for --ifconfig, plus
             # "<gw6>/<len> <remote6>" of the first IPv6 pool for --ifconfig-ipv6.

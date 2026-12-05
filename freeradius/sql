@@ -1,6 +1,7 @@
 # FreeRADIUS SQL module: users, groups, pools, routes and accounting in MySQL.
-# Mounted as /etc/freeradius/mods-enabled/sql. The stock "default" site
-# already calls "-sql" in authorize, accounting, session and post-auth.
+# Mounted as /etc/freeradius/mods-enabled/sql. The site (freeradius/default)
+# calls it in authorize, accounting and post-auth; the sqlippool instances
+# (freeradius/sqlippool) use its connections for vpn_ippool.
 #
 # What the VPN reads (see mysql/init/02-vpn.sql for the model):
 #   radcheck       password per user
@@ -8,7 +9,7 @@
 #   radgroupreply  the group's Framed-Pool, Framed-Route, Framed-IPv6-Route,
 #                  Session-Timeout, Class
 # Accounting goes to radacct; logins to radpostauth (password blanked by a
-# trigger in the database).
+# trigger in the database). Address leases are in vpn_ippool.
 #
 # Connection settings come from the container environment (docker-compose.yml,
 # .env): SQL_HOST, SQL_PORT, SQL_USER, SQL_PASSWORD, SQL_DATABASE.

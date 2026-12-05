@@ -10,9 +10,14 @@ Input:
     untrusted_ip / untrusted_ip6 / untrusted_port   client's public address
 Output:
     exit 0 = accept, anything else = reject.
-    On Access-Accept the reply attributes (Framed-Pool, Class,
-    Session-Timeout, ...) are saved for client-connect, keyed by the client's
-    real ip:port (see vpnlib.save_session).
+    On Access-Accept the reply attributes (Framed-Pool, Framed-IP-Address,
+    Framed-IPv6-Address, Class, Session-Timeout, ...) are saved for
+    client-connect, keyed by the client's real ip:port (see
+    vpnlib.save_session).
+
+The Access-Request carries NAS-Port-Id = the client's ip:port, the key of the
+session's address lease in FreeRADIUS. On renegotiation it is the same, so
+FreeRADIUS renews the same addresses instead of assigning new ones.
 
 Note: OpenVPN waits for this script to finish, so the RADIUS timeout/retries
 bound how long a slow RADIUS server can stall the server.
@@ -59,7 +64,8 @@ def main():
 
     try:
         settings = vpnlib.load_settings()
-        accepted, attrs = vpnlib.authenticate(settings, username, password, peer)
+        accepted, attrs = vpnlib.authenticate(settings, username, password, peer,
+                                              nas_port_id=vpnlib.port_id(env, "untrusted"))
     except Exception as e:  # timeout, bad config, ...
         vpnlib.log(NAME, f"reject {username!r} from {peer}: RADIUS error: {e!r}")
         return 1
@@ -71,7 +77,9 @@ def main():
     # Housekeeping first, so the hand-off directory cannot grow without bound.
     vpnlib.prune_sessions()
     vpnlib.save_session(vpnlib.session_key(env, "untrusted"), {"username": username, "attrs": attrs})
-    vpnlib.log(NAME, f"accept {username!r} from {peer}, Framed-Pool={vpnlib.first(attrs.get('Framed-Pool'))}")
+    vpnlib.log(NAME, f"accept {username!r} from {peer}, Framed-Pool={vpnlib.first(attrs.get('Framed-Pool'))}, "
+                     f"ip {vpnlib.first(attrs.get('Framed-IP-Address'))}, "
+                     f"ipv6 {vpnlib.first(attrs.get('Framed-IPv6-Address'))}")
     return 0
 
 

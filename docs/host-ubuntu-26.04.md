@@ -55,8 +55,8 @@ sudo -i                                   # root shell for everything below
 install -d -o root -g root -m 750 /opt/vpn
 # copy or clone the repository into /opt/vpn, then:
 cd /opt/vpn
-chmod 644 freeradius/clients.conf freeradius/sql openvpn/pools.json mysql/init/*   # see note below
-(umask 077; cp .env.example .env)         # then set RADIUS_SECRET, SQL_PASSWORD, SQL_ROOT_PASSWORD
+chmod 644 freeradius/* mysql/init/*      # see note below
+(umask 077; cp .env.example .env)         # then set RADIUS_SECRET, SQL_PASSWORD, SQL_ROOT_PASSWORD, SQL_OPENVPN_PASSWORD
                                           # (openssl rand -hex 32 each) and VPN_PUBLIC_HOST
 docker compose build
 docker compose run --rm --no-deps --entrypoint init-pki.sh openvpn   # creates data/pki
@@ -255,7 +255,7 @@ sudo augenrules --load
 ## 10. Secrets and backups
 
 - **Back up `/opt/vpn/.env` and `/opt/vpn/data/pki/`.** If you lose them, you have to re-issue `client.ovpn` to every user. Encrypt the backups.
-- **Back up the user database** with a consistent dump rather than copying `data/mysql/` while it runs:
+- **Back up the database** (users, groups, pools and accounting) with a consistent dump rather than copying `data/mysql/` while it runs:
 
   ```sh
   docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --triggers radius' | gzip > radius-$(date +%F).sql.gz
@@ -263,6 +263,7 @@ sudo augenrules --load
 
   `radacct` grows with every session. Archive or prune old rows (`acctstoptime` older than your retention period) as your policy requires.
 - **Rotate `SQL_PASSWORD`** with `ALTER USER 'radius'@'%' IDENTIFIED BY '…'` as root, then update `.env` and run `docker compose up -d`. The `MYSQL_*` variables are only read on the database's first start.
+- **Rotate `SQL_OPENVPN_PASSWORD`** by updating `.env`, then `docker compose up -d mysql`, `docker compose exec -T mysql sh < mysql/init/03-grants.sh` (it sets the new password) and `docker compose up -d`.
 - **Move the CA private key offline** after `init-pki.sh`, from `data/pki/easyrsa/private/ca.key`. The running server doesn't need it, only issuing or re-issuing certificates does.
 - **Rotate `RADIUS_SECRET`** by editing `.env` and running `docker compose up -d`. Both containers read it from `.env`.
 

@@ -1,0 +1,48 @@
+# Address assignment from MySQL: two rlm_sqlippool instances, one per family.
+# Mounted as /etc/freeradius/mods-enabled/sqlippool; called from the site
+# (freeradius/default) in post-auth and accounting.
+#
+# Both use the table vpn_ippool (mysql/init/02-pools.sql). OpenVPN fills it
+# at startup from the pool table: one row per IPv4 client address, and as many
+# random IPv6 addresses for dual-stack pools. The pool is Pool-Name, which the
+# site copies from the group's Framed-Pool.
+#
+# A lease belongs to one connection: nas = NAS-Identifier, pool_key =
+# User-Name/NAS-Port-Id, where NAS-Port-Id is the client's ip:port (sent by
+# the OpenVPN hooks in auth and accounting alike).
+#   - Access-Request: an existing live lease of the connection is renewed
+#     (the hourly TLS renegotiation re-authenticates), otherwise the
+#     least-recently used free address of the pool is leased.
+#   - Accounting Start / Interim-Update: renew. Stop: free at once.
+#   - A lease nobody renews expires after lease_duration. It must stay longer
+#     than OpenVPN's reneg-sec (3600 s), or leases would expire mid-session.
+# The SQL connection is the "sql" module's (freeradius/sql); its user needs
+# SELECT and UPDATE on vpn_ippool. Values are escaped by the sql module.
+
+sqlippool sqlippool {
+	sql_module_instance = "sql"
+	dialect = "mysql"
+	pool_name = "Pool-Name"
+	ippool_table = "vpn_ippool"
+	lease_duration = 7200
+	attribute_name = Framed-IP-Address
+	req_attribute_name = Framed-IP-Address
+	pool_key = "%{User-Name}/%{NAS-Port-Id}"
+	family = 4
+
+	$INCLUDE ${confdir}/mods-config/vpn-ippool-queries.conf
+}
+
+sqlippool sqlippool6 {
+	sql_module_instance = "sql"
+	dialect = "mysql"
+	pool_name = "Pool-Name"
+	ippool_table = "vpn_ippool"
+	lease_duration = 7200
+	attribute_name = Framed-IPv6-Address
+	req_attribute_name = Framed-IPv6-Address
+	pool_key = "%{User-Name}/%{NAS-Port-Id}"
+	family = 6
+
+	$INCLUDE ${confdir}/mods-config/vpn-ippool-queries.conf
+}

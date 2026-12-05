@@ -7,7 +7,9 @@
 #
 # VPN traffic is routed, not NATed, so the upstream firewall (OPNsense) sees
 # each client's real address. Two pieces of host routing make that work, for
-# every pool in openvpn/pools.json (its "cidr" and, if set, "cidr6"):
+# every pool (its "cidr" and, if set, "cidr6"). The pools live in MySQL; the
+# openvpn container writes a snapshot of them to data/vpn/pools.json at every
+# start, and this script reads it:
 #
 #  1. Return routes: each pool subnet is reachable via the openvpn container
 #     on the Docker bridge "br-vpn". Without them, replies to VPN clients
@@ -23,7 +25,7 @@
 #
 # "up" first removes all routes via the container and all rules it created,
 # then installs the current set: re-running it after adding or removing a
-# pool leaves no stale routes behind.
+# pool (and restarting openvpn) leaves no stale routes behind.
 #
 # Settings, read from the project's .env (all optional):
 #   UPLINK_GATEWAY     IPv4 next hop for VPN traffic; unset = host default route
@@ -52,15 +54,24 @@ envval() {
     sed -n "s/^$1=//p" "$DIR/.env" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
 }
 
-# poolnets <cidr|cidr6>: every pool's value of that key in pools.json, one
+POOLS_FILE=$DIR/data/vpn/pools.json
+
+# poolnets <cidr|cidr6>: every pool's value of that key in the snapshot, one
 # per line. (Only pools have these keys.)
 poolnets() {
-    grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$DIR/openvpn/pools.json" | sed 's/.*"\([^"]*\)"$/\1/'
+    grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$POOLS_FILE" | sed 's/.*"\([^"]*\)"$/\1/'
 }
 
-POOLS4=$(poolnets cidr)
-[ -n "$POOLS4" ] || { echo "vpn-routes: no pools in $DIR/openvpn/pools.json" >&2; exit 1; }
-POOLS6=$(poolnets cidr6)
+# "down" and "status" work without the snapshot; "up" needs it.
+POOLS4=""; POOLS6=""
+if [ -f "$POOLS_FILE" ]; then
+    POOLS4=$(poolnets cidr)
+    POOLS6=$(poolnets cidr6)
+fi
+if [ "${1:-}" = up ] && [ -z "$POOLS4" ]; then
+    echo "vpn-routes: no pools in $POOLS_FILE (the openvpn container writes it at startup)" >&2
+    exit 1
+fi
 VPN_IP=$(envval VPN_CONTAINER_IP); VPN_IP=${VPN_IP:-172.30.0.10}
 VPN_IP6=$(envval VPN_CONTAINER_IP6); VPN_IP6=${VPN_IP6:-fd00:172:30::10}
 GATEWAY=$(envval UPLINK_GATEWAY)

@@ -4,6 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
         openvpn easy-rsa openssl python3 nftables iproute2 iputils-ping ca-certificates \
+        python3-pymysql python3-cryptography \
  && (apt-get install -y --no-install-recommends python3-pyrad \
      || (apt-get install -y --no-install-recommends python3-pip \
          && pip3 install --no-cache-dir --break-system-packages pyrad)) \

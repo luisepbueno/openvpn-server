@@ -1,13 +1,16 @@
 #!/usr/bin/python3
-"""client-disconnect hook: release the client's IP lease and send Accounting-Stop.
+"""client-disconnect hook: forget the session and send Accounting-Stop.
+
+The Accounting-Stop also makes FreeRADIUS free the session's addresses in
+vpn_ippool (it finds them by User-Name + NAS-Port-Id).
 
 OpenVPN calls this when a session ends: the client quit, a ping timeout, a
 session-timeout, or a newer login of the same user replaced it. It is also
 called for clients that connect.py refused. Those have no VPN address, so
-there is nothing to release.
+there is nothing to release (connect.py already freed their addresses).
 
 Input (environment set by OpenVPN):
-    ifconfig_pool_remote_ip   VPN address of the client (the lease key)
+    ifconfig_pool_remote_ip   VPN address of the client (the registry key)
     common_name               the username
     bytes_received / bytes_sent / time_duration   session statistics
 The exit code is ignored by OpenVPN; this script always returns 0.
@@ -23,11 +26,11 @@ NAME = "disconnect"
 
 
 def main():
-    """Release the lease of the disconnecting client and report the session.
+    """Forget the disconnecting client's session and report it.
 
     Steps:
-      1. find and remove the lease by the client's VPN IPv4 address (this
-         also frees the session's IPv6 address, stored in the same lease)
+      1. find and remove the session by the client's VPN IPv4 address (its
+         IPv6 address is stored in the same entry)
       2. log the session statistics
       3. send Accounting-Stop with the session id and Class saved at connect
          time (failures are logged, never fatal)
@@ -63,8 +66,8 @@ def main():
         # the Start that connect.py sent.
         vpnlib.accounting(vpnlib.load_settings(), "Stop", lease["username"], lease["session_id"],
                           framed_ip=ip, framed_ip6=lease.get("ipv6"), calling_station=peer,
-                          class_hex=lease.get("class", []),
-                          stats=stats)
+                          class_hex=lease.get("class", []), stats=stats,
+                          nas_port_id=lease.get("port_id") or vpnlib.port_id(env, "trusted"))
     except Exception as e:
         vpnlib.log(NAME, f"Accounting-Stop failed for {username!r}: {e!r}")
     return 0

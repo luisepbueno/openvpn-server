@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Generate the container's nftables ruleset from pools.json.
+"""Generate the container's nftables ruleset from the pool snapshot.
 
     nft-gen.py [--deny CIDR ...] | nft -f -
 
@@ -104,7 +104,7 @@ def build_ruleset(cfg, deny=()):
 
 
 def main():
-    """Parse --deny arguments, load pools.json and print the ruleset to stdout."""
+    """Parse --deny arguments, load the pool snapshot and print the ruleset to stdout."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--deny", action="append", default=[], help="CIDR VPN clients may never reach (IPv4 or IPv6)")
     args = ap.parse_args()

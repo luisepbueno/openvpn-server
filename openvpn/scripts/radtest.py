@@ -5,6 +5,8 @@
 
 Sends the same Access-Request auth.py would send, prints the decision, every
 reply attribute and the pool the user would get. Exit 0 on Access-Accept.
+It sends no NAS-Port-Id, so FreeRADIUS assigns no addresses (and leases
+nothing): addresses only come with a real connection.
 Needs the container to be running (it reads /run/openvpn/settings.json).
 """
 import os
@@ -24,5 +26,6 @@ for k, v in attrs.items():
     print(f"  {k} = {v}")
 cfg = vpnlib.load_pools()
 if ok:
-    print(f"-> would be assigned pool: {vpnlib.resolve_pool(cfg, vpnlib.first(attrs.get('Framed-Pool')))}")
+    pool = vpnlib.resolve_pool(cfg, vpnlib.first(attrs.get("Framed-Pool")))
+    print(f"-> would be assigned pool: {pool}" + ("" if pool else " (refused at connect)"))
 sys.exit(0 if ok else 1)

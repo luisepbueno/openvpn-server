@@ -22,22 +22,32 @@ services:
       VPN_PUBLIC_HOST: ${VPN_PUBLIC_HOST:-}
       VPN_PUBLIC_HOST6: ${VPN_PUBLIC_HOST6:-}
       VPN_PORT: ${VPN_PORT:-1194}
+      # The pools (vpn_pools, ...) are read at startup by OpenVPN's own
+      # least-privilege account, which also fills vpn_ippool. Defaults point
+      # at the bundled mysql.
+      SQL_HOST: ${SQL_HOST:-mysql}
+      SQL_PORT: ${SQL_PORT:-3306}
+      SQL_DATABASE: ${SQL_DATABASE:-radius}
+      SQL_OPENVPN_USER: ${SQL_OPENVPN_USER:-vpn_openvpn}
+      SQL_OPENVPN_PASSWORD: ${SQL_OPENVPN_PASSWORD:?set SQL_OPENVPN_PASSWORD in .env}
     # File mounts use create_host_path: false. Otherwise Docker silently creates
     # an empty root-owned *directory* when the source file is missing.
     volumes:
       - ./data/pki:/etc/openvpn/pki
-      - type: bind
-        source: ./openvpn/pools.json
-        target: /etc/openvpn/pools.json
-        read_only: true
-        bind:
-          create_host_path: false
+      # Snapshot of the pool tables, written at startup; the host's
+      # vpn-routes.sh reads it from data/vpn/pools.json.
+      - ./data/vpn:/var/lib/vpn
     networks:
       vpnnet:
         ipv4_address: 172.30.0.10
         ipv6_address: fd00:172:30::10
     depends_on:
-      - freeradius
+      freeradius:
+        condition: service_started
+      # Only when the bundled database is enabled (COMPOSE_PROFILES=mysql).
+      mysql:
+        condition: service_healthy
+        required: false
 
   freeradius:
     image: freeradius/freeradius-server:latest-3.2
@@ -55,7 +65,8 @@ services:
     environment:
       RADIUS_SECRET: ${RADIUS_SECRET:?set RADIUS_SECRET in .env}
       RADIUS_DEBUG: ${RADIUS_DEBUG:-false}
-      # Users, groups and accounting (freeradius/sql). Defaults point at the
+      # Users, groups, address leases and accounting (freeradius/sql,
+      # freeradius/sqlippool). Defaults point at the
       # bundled mysql service; set SQL_HOST etc. for an external server.
       SQL_HOST: ${SQL_HOST:-mysql}
       SQL_PORT: ${SQL_PORT:-3306}
@@ -77,6 +88,24 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: ./freeradius/sqlippool
+        target: /etc/freeradius/mods-enabled/sqlippool
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./freeradius/ippool-queries.conf
+        target: /etc/freeradius/mods-config/vpn-ippool-queries.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./freeradius/default
+        target: /etc/freeradius/sites-available/default
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       vpnnet:
         ipv4_address: 172.30.0.20
@@ -88,7 +117,7 @@ services:
         required: false
     # No published ports: only reachable from the compose network.
 
-  # Bundled database for users, groups and accounting. Enabled by
+  # Bundled database for users, groups, pools and accounting. Enabled by
   # COMPOSE_PROFILES=mysql in .env; leave the profile out to use an external
   # server (SQL_HOST). mysql/init/ runs once, on an empty data/mysql.
   mysql:
@@ -101,6 +130,9 @@ services:
       MYSQL_PASSWORD: ${SQL_PASSWORD:?set SQL_PASSWORD in .env}
       MYSQL_ROOT_PASSWORD: ${SQL_ROOT_PASSWORD:?set SQL_ROOT_PASSWORD in .env}
       SQL_SAMPLE_DATA: ${SQL_SAMPLE_DATA:-false}
+      # For mysql/init/03-grants.sh: the account OpenVPN reads the pools with.
+      SQL_OPENVPN_USER: ${SQL_OPENVPN_USER:-vpn_openvpn}
+      SQL_OPENVPN_PASSWORD: ${SQL_OPENVPN_PASSWORD:?set SQL_OPENVPN_PASSWORD in .env}
     volumes:
       - ./data/mysql:/var/lib/mysql
       - type: bind
@@ -121,8 +153,8 @@ services:
       vpnnet:
         ipv4_address: 172.30.0.30
         ipv6_address: fd00:172:30::30
-    # No published ports: only FreeRADIUS (and admins via "docker compose
-    # exec mysql mysql ...") reach it. VPN clients are blocked from the whole
+    # No published ports: only FreeRADIUS, OpenVPN (and admins via "docker
+    # compose exec mysql mysql ...") reach it. VPN clients are blocked from the whole
     # Docker network by the openvpn container's firewall.
 
 networks:

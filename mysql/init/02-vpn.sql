@@ -3,7 +3,7 @@
 -- The VPN's data model on top of the standard tables:
 --   radcheck       username -> password (Crypt-Password or Cleartext-Password)
 --   radusergroup   username -> its one group
---   radgroupreply  group    -> Framed-Pool (a pool name from openvpn/pools.json),
+--   radgroupreply  group    -> Framed-Pool (a pool name from vpn_pools, see 02-pools.sql),
 --                             Framed-Route / Framed-IPv6-Route (one row each),
 --                             optional Session-Timeout and Class
 --

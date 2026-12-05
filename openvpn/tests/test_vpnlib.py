@@ -13,7 +13,9 @@ import os
 import sys
 import tempfile
 import time
+import types
 import unittest
+import unittest.mock
 
 # The scripts live next to the tests in the repo, and in /etc/openvpn/scripts
 # inside the image (where the tests are copied to /opt/vpn-tests).
@@ -23,7 +25,6 @@ SCRIPTS = next(p for p in (os.path.join(HERE, "..", "scripts"), "/etc/openvpn/sc
 sys.path.insert(0, SCRIPTS)
 
 if os.name == "nt":  # fcntl is POSIX-only; a no-op stub lets the logic run on Windows
-    import types
     sys.modules["fcntl"] = types.SimpleNamespace(flock=lambda *a: None, LOCK_EX=2)
 
 import vpnlib  # noqa: E402
@@ -33,13 +34,12 @@ spec = importlib.util.spec_from_file_location("nftgen", os.path.join(SCRIPTS, "n
 nftgen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(nftgen)
 
-# Valid baseline config: independent pools, each with its own gateway.
-# "staff" is dual-stack (random IPv6 in a /64), full tunnel, gateways left
+# Valid baseline config (the snapshot format): independent pools, each with
+# its own gateway. "staff" is dual-stack (a /64), full tunnel, gateways left
 # to their defaults. "tiny" is IPv4-only, from an unrelated range, with an
-# explicit gateway; a /30 leaves room for exactly one client (exhaustion
-# test) and it has a pool route to test route merging.
+# explicit gateway; a /30 leaves room for exactly one client, and it has a
+# pool route to test route merging.
 BASE = {
-    "default_pool": None,
     "pools": {
         "staff": {"cidr": "10.8.1.0/24", "cidr6": "2001:db8:8:1::/64", "redirect_gateway": True,
                   "dns": ["1.1.1.1", "2606:4700:4700::1111"], "push_routes": ["2001:db8:50::/48"]},
@@ -56,14 +56,18 @@ def write_cfg(d, cfg):
     return path
 
 
-def _alloc_worker(args):
-    """Allocate one 'staff' address in a separate process (concurrency test).
+def _register_worker(args):
+    """Register a session in a separate process (concurrency test).
 
-    Module-level so multiprocessing can pickle it.
+    Module-level so multiprocessing can pickle it. Returns True when the
+    address was registered, False on a conflict.
     """
-    run_dir, pools_path = args
-    cfg = vpnlib.load_pools(pools_path)
-    return vpnlib.allocate(cfg, "staff", {"username": "u"}, run_dir=run_dir)  # (ipv4, ipv6)
+    run_dir, ip = args
+    try:
+        vpnlib.register("staff", ip, None, {"username": ip}, run_dir=run_dir)
+        return True
+    except vpnlib.AddressConflict:
+        return False
 
 
 class Base(unittest.TestCase):
@@ -81,7 +85,7 @@ class Base(unittest.TestCase):
         self.tmp.cleanup()
 
     def bad(self, **changes):
-        """Assert that BASE with the given changes is rejected by load_pools.
+        """Assert that BASE with the given changes is rejected by load_pools / parse_pools.
 
         Keyword "pool_<anything>" updates the "staff" pool with the given dict,
         "tiny_<anything>" the "tiny" pool; any other keyword replaces that
@@ -102,7 +106,7 @@ class Base(unittest.TestCase):
 
 
 class TestConfig(Base):
-    """pools.json validation and pool selection."""
+    """Pool validation (parse_pools, load_pools) and pool selection."""
 
     def test_valid(self):
         """The baseline loads; gateways default to the first host (IPv6: ::1) or are taken as given."""
@@ -126,18 +130,19 @@ class TestConfig(Base):
         self.bad(tiny_x={"gateway": "not-an-ip"})
         self.bad(tiny_x={"cidr": "10.20.2.0/31", "gateway": None})   # no room for a client
 
-    def test_removed_supernet_keys_rejected(self):
-        """The old top-level supernet/gateway keys fail loudly instead of being ignored."""
-        for key, value in (("supernet", "10.8.0.0/16"), ("gateway", "10.8.0.1"),
-                           ("supernet6", "2001:db8:8::/48"), ("gateway6", "2001:db8:8::1")):
-            cfg = json.loads(json.dumps(BASE))
-            cfg[key] = value
-            with self.subTest(key=key), self.assertRaises(vpnlib.ConfigError):
-                vpnlib.load_pools(write_cfg(self.dir, cfg))
+    def test_pool_size_limit(self):
+        """Every address becomes a vpn_ippool row, so pools are at most a /16."""
+        self.bad(tiny_x={"cidr": "10.20.0.0/15", "gateway": None})
+        cfg = json.loads(json.dumps(BASE))
+        cfg["pools"]["tiny"] = {"cidr": "10.20.0.0/16"}
+        self.assertEqual(str(vpnlib.parse_pools(cfg)["pools"]["tiny"]["gateway"]), "10.20.0.1")
 
-    def test_unknown_default(self):
-        """default_pool must name a defined pool."""
-        self.bad(default_pool="nope")
+    def test_missing_or_empty(self):
+        """No snapshot, or no pools at all, is a configuration error."""
+        with self.assertRaises(vpnlib.ConfigError):
+            vpnlib.load_pools(os.path.join(self.dir, "missing.json"))
+        with self.assertRaises(vpnlib.ConfigError):
+            vpnlib.parse_pools({"pools": {}})
 
     def test_ipv6_config(self):
         """IPv6 settings load as networks/addresses, split by family."""
@@ -187,18 +192,11 @@ class TestConfig(Base):
                 vpnlib.load_pools(write_cfg(self.dir, cfg))
         self.bad(tiny_x={"domain": "a..b"})
 
-    def test_removed_filter_keys_rejected(self):
-        """The old per-pool "allow"/"peers" filters fail loudly instead of being ignored."""
-        self.bad(pool_x={"allow": ["0.0.0.0/0"]})
-        self.bad(pool_x={"peers": ["tiny"]})
-
     def test_resolve_pool(self):
-        """Known Framed-Pool wins; otherwise default_pool (None = refuse)."""
+        """A known Framed-Pool is used; anything else is None (refuse)."""
         self.assertEqual(vpnlib.resolve_pool(self.cfg, "staff"), "staff")
         self.assertIsNone(vpnlib.resolve_pool(self.cfg, "unknown"))
         self.assertIsNone(vpnlib.resolve_pool(self.cfg, None))
-        self.cfg["default_pool"] = "tiny"
-        self.assertEqual(vpnlib.resolve_pool(self.cfg, "unknown"), "tiny")
 
     def test_pool_networks_and_tun_addresses(self):
         """Helpers used by the firewall, routes and tun-up.sh list every pool."""
@@ -208,58 +206,231 @@ class TestConfig(Base):
                          [(4, "10.8.1.1/24"), (6, "2001:db8:8:1::1/64"), (4, "10.20.2.2/30")])
 
 
-class TestLeases(Base):
-    """IP allocation and release."""
+class TestAddresses(Base):
+    """Addresses assigned by FreeRADIUS, and the local session registry."""
 
-    def test_allocate_release_reuse(self):
-        """The gateway is never handed out; exhaustion raises; released IPs are reused."""
-        a, a6 = vpnlib.allocate(self.cfg, "tiny", {"username": "a"}, run_dir=self.dir)
-        self.assertEqual(a, "10.20.2.1")   # .2 is tiny's gateway
-        self.assertIsNone(a6)              # IPv4-only pool
-        with self.assertRaises(vpnlib.PoolExhausted):
-            vpnlib.allocate(self.cfg, "tiny", {"username": "b"}, run_dir=self.dir)
-        self.assertEqual(vpnlib.release(a, run_dir=self.dir)["username"], "a")
-        self.assertIsNone(vpnlib.release(a, run_dir=self.dir))
-        self.assertEqual(vpnlib.allocate(self.cfg, "tiny", {"username": "c"}, run_dir=self.dir)[0], a)
+    def test_assigned_addresses(self):
+        """Framed-IP-Address / Framed-IPv6-Address inside the pool are accepted."""
+        attrs = {"Framed-IP-Address": ["10.8.1.9"], "Framed-IPv6-Address": ["2001:db8:8:1::abcd"]}
+        self.assertEqual(vpnlib.assigned_addresses(self.cfg, "staff", attrs),
+                         ("10.8.1.9", "2001:db8:8:1::abcd"))
+        self.assertEqual(vpnlib.assigned_addresses(self.cfg, "tiny", {"Framed-IP-Address": ["10.20.2.1"]}),
+                         ("10.20.2.1", None))
 
-    def test_pools_are_independent(self):
-        """Each pool allocates from its own subnet, skipping its own gateway."""
-        self.assertEqual(vpnlib.allocate(self.cfg, "staff", {}, run_dir=self.dir)[0], "10.8.1.2")
-        self.assertEqual(vpnlib.allocate(self.cfg, "tiny", {}, run_dir=self.dir)[0], "10.20.2.1")
+    def test_bad_ipv4_refuses(self):
+        """A missing IPv4 address, or one outside the pool or on its gateway, refuses the client."""
+        for value in (None, "garbage", "10.8.2.5", "10.20.2.2", "10.20.2.0", "10.20.2.3"):
+            attrs = {"Framed-IP-Address": [value]} if value else {}
+            with self.subTest(value=value), self.assertRaises(vpnlib.ConfigError):
+                vpnlib.assigned_addresses(self.cfg, "tiny", attrs)
 
-    def test_ipv6_allocated_independently(self):
-        """Dual-stack pools lease a random, unique IPv6 address stored in the same lease."""
-        net6 = self.cfg["pools"]["staff"]["network6"]
-        got = [vpnlib.allocate(self.cfg, "staff", {}, run_dir=self.dir) for _ in range(20)]
-        v6 = [ipaddress.IPv6Address(ip6) for _, ip6 in got]
-        self.assertEqual(len(set(v6)), 20)
-        for a in v6:
-            self.assertIn(a, net6)
-            self.assertNotEqual(a, net6.network_address)  # subnet-router anycast
-            self.assertNotEqual(a, self.cfg["pools"]["staff"]["gateway6"])
-        ip, ip6 = got[0]
-        self.assertEqual(vpnlib.list_leases(run_dir=self.dir)[ip]["ipv6"], ip6)
-        self.assertEqual(vpnlib.release(ip, run_dir=self.dir)["ipv6"], ip6)
+    def test_bad_or_missing_ipv6_is_dropped_with_warning(self):
+        """IPv6 is optional: a bad or missing address means IPv4 only, with a warning."""
+        for attrs6 in ({}, {"Framed-IPv6-Address": ["2001:db8:9::1"]},
+                       {"Framed-IPv6-Address": ["2001:db8:8:1::1"]},      # the gateway6
+                       {"Framed-IPv6-Address": ["2001:db8:8:1::"]}):      # subnet-router anycast
+            warnings = []
+            got = vpnlib.assigned_addresses(self.cfg, "staff", {"Framed-IP-Address": ["10.8.1.9"], **attrs6},
+                                            warn=warnings.append)
+            with self.subTest(attrs6=attrs6):
+                self.assertEqual(got, ("10.8.1.9", None))
+                self.assertEqual(len(warnings), 1)
+        # An IPv4-only pool ignores an IPv6 address.
+        warnings = []
+        got = vpnlib.assigned_addresses(self.cfg, "tiny", {"Framed-IP-Address": ["10.20.2.1"],
+                                                           "Framed-IPv6-Address": ["2001:db8:8:1::5"]},
+                                        warn=warnings.append)
+        self.assertEqual((got, len(warnings)), (("10.20.2.1", None), 1))
 
-    def test_ipv6_exhaustion_leases_nothing(self):
-        """A full IPv6 prefix refuses the session without taking an IPv4 address."""
-        cfg = json.loads(json.dumps(BASE))
-        cfg["pools"]["staff"]["cidr6"] = "2001:db8:8:1::/124"   # 15 addresses, minus the gateway
-        cfg = vpnlib.load_pools(write_cfg(self.dir, cfg))
-        got = [vpnlib.allocate(cfg, "staff", {}, run_dir=self.dir)[1] for _ in range(14)]
-        self.assertNotIn("2001:db8:8:1::1", got)   # the gateway6
-        with self.assertRaises(vpnlib.PoolExhausted):
-            vpnlib.allocate(cfg, "staff", {}, run_dir=self.dir)
-        self.assertEqual(len(vpnlib.list_leases(run_dir=self.dir)), 14)
+    def test_register_release(self):
+        """A session is registered once; a second one on either address is refused."""
+        vpnlib.register("staff", "10.8.1.9", "2001:db8:8:1::5", {"username": "a"}, run_dir=self.dir)
+        with self.assertRaises(vpnlib.AddressConflict):
+            vpnlib.register("staff", "10.8.1.9", None, {"username": "b"}, run_dir=self.dir)
+        with self.assertRaises(vpnlib.AddressConflict):
+            vpnlib.register("staff", "10.8.1.10", "2001:db8:8:1::5", {"username": "b"}, run_dir=self.dir)
+        self.assertEqual(list(vpnlib.list_leases(run_dir=self.dir)), ["10.8.1.9"])
+        lease = vpnlib.release("10.8.1.9", run_dir=self.dir)
+        self.assertEqual((lease["username"], lease["ipv6"], lease["pool"]), ("a", "2001:db8:8:1::5", "staff"))
+        self.assertIsNone(vpnlib.release("10.8.1.9", run_dir=self.dir))
+        vpnlib.register("staff", "10.8.1.9", None, {"username": "b"}, run_dir=self.dir)
 
     @unittest.skipIf(os.name == "nt", "flock needs POSIX")
-    def test_concurrent_allocations_are_unique(self):
-        """40 allocations from 8 parallel processes never hand out an address twice."""
+    def test_concurrent_registrations(self):
+        """Parallel processes: each address is registered exactly once."""
+        ips = [f"10.8.1.{n}" for n in range(2, 22)] * 2
         with multiprocessing.get_context("fork").Pool(8) as p:
-            got = p.map(_alloc_worker, [(self.dir, self.pools_path)] * 40)
-        self.assertEqual(len({ip for ip, _ in got}), 40)
-        self.assertEqual(len({ip6 for _, ip6 in got}), 40)
-        self.assertEqual(len(vpnlib.list_leases(run_dir=self.dir)), 40)
+            got = p.map(_register_worker, [(self.dir, ip) for ip in ips])
+        self.assertEqual(sum(got), 20)
+        self.assertEqual(len(vpnlib.list_leases(run_dir=self.dir)), 20)
+
+
+class FakeCursor:
+    """Minimal DB-API cursor over in-memory tables, for sync_pools()."""
+
+    def __init__(self, db):
+        """db: {"settings": [...], "pools": [dict], "routes": [...], "ippool": [(id, pool, fam, addr)]}."""
+        self.db = db
+        self.result = []
+        self.description = None
+
+    def __enter__(self):
+        """Context manager, like pymysql cursors."""
+        return self
+
+    def __exit__(self, *exc):
+        """Nothing to close."""
+        return False
+
+    def execute(self, sql, args=None):
+        """Answer the handful of statements sync_pools() sends."""
+        self.db["log"].append(sql)
+        if sql.startswith("SELECT name, value FROM vpn_settings"):
+            self.result = list(self.db["settings"])
+        elif sql.startswith("SELECT name, cidr"):
+            cols = ["name", "cidr", "gateway", "cidr6", "gateway6", "redirect_gateway", "dns", "domain"]
+            self.description = [(c,) for c in cols]
+            self.result = [tuple(p.get(c) for c in cols) for p in self.db["pools"]]
+        elif sql.startswith("SELECT pool_name, prefix"):
+            self.result = list(self.db["routes"])
+        elif sql.startswith("SELECT id, pool_name, family, address FROM vpn_ippool"):
+            self.result = list(self.db["ippool"])
+        elif sql.startswith("DELETE FROM vpn_ippool"):
+            self.db["ippool"] = [r for r in self.db["ippool"] if r[0] not in args]
+        elif sql.startswith("SELECT COUNT(*)"):
+            self.result = [(len(self.db["ippool"]),)]
+        elif sql.startswith("UPDATE vpn_ippool"):
+            self.db["freed"] = True
+        else:
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+    def executemany(self, sql, rows):
+        """INSERT INTO vpn_ippool ... (pool_name, family, address)."""
+        assert sql.startswith("INSERT INTO vpn_ippool"), sql
+        next_id = max((r[0] for r in self.db["ippool"]), default=0) + 1
+        for i, (pool, fam, addr) in enumerate(rows):
+            self.db["ippool"].append((next_id + i, pool, fam, addr))
+
+    def fetchall(self):
+        """Rows of the last SELECT."""
+        return self.result
+
+    def fetchone(self):
+        """First row of the last SELECT."""
+        return self.result[0]
+
+
+class FakeConn:
+    """Minimal DB-API connection wrapping FakeCursor."""
+
+    def __init__(self, db):
+        """Keep the shared in-memory database."""
+        self.db = db
+        self.db.setdefault("log", [])
+        self.committed = False
+
+    def cursor(self):
+        """A new cursor on the same data."""
+        return FakeCursor(self.db)
+
+    def commit(self):
+        """Remember that the transaction was committed."""
+        self.committed = True
+
+
+class TestSync(Base):
+    """Pools from MySQL: table rows -> snapshot, and filling vpn_ippool."""
+
+    POOL_ROWS = [
+        {"name": "admins", "cidr": "10.8.10.0/29", "gateway": "10.8.10.1", "cidr6": None, "gateway6": None,
+         "redirect_gateway": 0, "dns": None, "domain": None},
+        {"name": "staff", "cidr": "10.8.1.0/28", "gateway": "10.8.1.1", "cidr6": "2001:db8:8:1::/64",
+         "gateway6": None, "redirect_gateway": 1, "dns": "1.1.1.1 2606:4700:4700::1111", "domain": ""},
+    ]
+
+    def test_pools_from_rows(self):
+        """NULL columns inherit the defaults, '' means none; routes are attached to their pool."""
+        raw = vpnlib.pools_from_rows([("dns", "10.0.0.53 2001:db8::53"), ("domain", "corp.example.com")],
+                                     self.POOL_ROWS, [("staff", "192.168.50.0/24"), ("staff", "2001:db8:50::/48")])
+        cfg = vpnlib.parse_pools(raw)
+        admins, staff = cfg["pools"]["admins"], cfg["pools"]["staff"]
+        self.assertEqual(list(cfg["pools"]), ["admins", "staff"])   # table order
+        self.assertEqual((admins["dns"], admins["dns6"], admins["domain"]), (["10.0.0.53"], [], "corp.example.com"))
+        self.assertEqual((staff["dns"], staff["dns6"], staff["domain"]), (["1.1.1.1"], ["2606:4700:4700::1111"], None))
+        self.assertTrue(staff["redirect_gateway"])
+        self.assertFalse(admins["redirect_gateway"])
+        self.assertEqual(str(staff["gateway6"]), "2001:db8:8:1::1")
+        self.assertEqual([str(r) for r in staff["push_routes"] + staff["push_routes6"]],
+                         ["192.168.50.0/24", "2001:db8:50::/48"])
+        with self.assertRaises(vpnlib.ConfigError):
+            vpnlib.pools_from_rows([("dnss", "1.1.1.1")], self.POOL_ROWS, [])
+
+    def test_ipv6_addresses(self):
+        """Random, unique, inside the prefix; never the anycast address, gateway6 or a taken one."""
+        net6 = ipaddress.ip_network("2001:db8:8:1::/64")
+        gw6 = ipaddress.ip_address("2001:db8:8:1::1")
+        got = vpnlib.ipv6_addresses(net6, gw6, 200, taken={"2001:db8:8:1::2"})
+        self.assertEqual(len(set(got)), 200)
+        for a in map(ipaddress.IPv6Address, got):
+            self.assertIn(a, net6)
+            self.assertNotIn(a, (net6.network_address, gw6, ipaddress.IPv6Address("2001:db8:8:1::2")))
+        # A small prefix is filled in order and can run out: a /124 has 16
+        # addresses minus the anycast and the gateway.
+        small = vpnlib.ipv6_addresses(ipaddress.ip_network("2001:db8::/124"),
+                                      ipaddress.ip_address("2001:db8::1"), 100)
+        self.assertEqual(small[:2], ["2001:db8::2", "2001:db8::3"])
+        self.assertEqual(len(small), 14)
+
+    def test_plan_ippool(self):
+        """IPv4 rows are the hosts minus the gateway; IPv6 matches the IPv4 count; stale rows go."""
+        cfg = vpnlib.parse_pools(vpnlib.pools_from_rows([], self.POOL_ROWS, []))
+        rows = [(1, "staff", 4, "10.8.1.2"),           # kept
+                (2, "staff", 4, "10.8.1.1"),           # the gateway: removed
+                (3, "gone", 4, "10.9.0.2"),            # removed pool
+                (4, "admins", 6, "2001:db8:8:a::5"),   # admins has no IPv6
+                (5, "staff", 6, "2001:db8:8:1::77"),   # kept
+                (6, "staff", 6, "2001:db8:9::1")]      # outside the prefix
+        delete, inserts = vpnlib.plan_ippool(cfg, rows)
+        self.assertEqual(sorted(delete), [2, 3, 4, 6])
+        v4 = {(p, a) for p, f, a in inserts if f == 4}
+        self.assertEqual(len([1 for p, _ in v4 if p == "staff"]), 13 - 1)    # /28: 14 hosts - gw - kept
+        self.assertEqual(len([1 for p, _ in v4 if p == "admins"]), 5)        # /29: 6 hosts - gw
+        self.assertNotIn(("staff", "10.8.1.1"), v4)
+        v6 = [a for p, f, a in inserts if f == 6]
+        self.assertEqual(len(v6), 13 - 1)    # as many as staff's IPv4 rows, minus the kept one
+        self.assertNotIn("2001:db8:8:1::77", v6)
+
+    def test_plan_ippool_is_stable(self):
+        """Running the plan on its own result changes nothing."""
+        cfg = vpnlib.parse_pools(vpnlib.pools_from_rows([], self.POOL_ROWS, []))
+        _, inserts = vpnlib.plan_ippool(cfg, [])
+        rows = [(i, p, f, a) for i, (p, f, a) in enumerate(inserts, 1)]
+        self.assertEqual(vpnlib.plan_ippool(cfg, rows), ([], []))
+
+    def test_sync_pools(self):
+        """Reads the tables, writes a loadable snapshot, fills vpn_ippool, frees every lease."""
+        db = {"settings": [("dns", "10.0.0.53")], "pools": self.POOL_ROWS,
+              "routes": [("admins", "192.168.50.0/24")], "ippool": [(1, "old", 4, "10.99.0.2")]}
+        conn = FakeConn(db)
+        path = os.path.join(self.dir, "snap", "pools.json")
+        cfg, stats = vpnlib.sync_pools(conn, path)
+        self.assertTrue(conn.committed)
+        self.assertTrue(db["freed"])
+        self.assertEqual(stats, {"deleted": 1, "inserted": 13 * 2 + 5, "rows": 13 * 2 + 5})
+        self.assertEqual(vpnlib.load_pools(path)["pools"].keys(), cfg["pools"].keys())
+        self.assertEqual(vpnlib.load_pools(path)["pools"]["admins"]["dns"], ["10.0.0.53"])
+        if os.name != "nt":
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+
+    def test_sync_pools_invalid_changes_nothing(self):
+        """Overlapping pools: ConfigError, no snapshot, no commit."""
+        rows = self.POOL_ROWS + [{"name": "x", "cidr": "10.8.1.0/24", "gateway": "10.8.1.1"}]
+        conn = FakeConn({"settings": [], "pools": rows, "routes": [], "ippool": []})
+        path = os.path.join(self.dir, "pools-new.json")
+        with self.assertRaises(vpnlib.ConfigError):
+            vpnlib.sync_pools(conn, path)
+        self.assertFalse(conn.committed)
+        self.assertFalse(os.path.exists(path))
 
 
 class TestSessions(Base):
@@ -273,6 +444,16 @@ class TestSessions(Base):
         s = vpnlib.pop_session(vpnlib.session_key(conn_env, "trusted"), run_dir=self.dir)
         self.assertEqual(s["username"], "alice")
         self.assertIsNone(vpnlib.pop_session(vpnlib.session_key(conn_env, "trusted"), run_dir=self.dir))
+
+    def test_port_id(self):
+        """NAS-Port-Id is the client's real ip:port, the same in auth and connect."""
+        self.assertEqual(vpnlib.port_id({"untrusted_ip": "203.0.113.5", "untrusted_port": "51000"}, "untrusted"),
+                         "203.0.113.5:51000")
+        self.assertEqual(vpnlib.port_id({"trusted_ip": "203.0.113.5", "trusted_port": "51000"}, "trusted"),
+                         "203.0.113.5:51000")
+        self.assertEqual(vpnlib.port_id({"trusted_ip6": "2001:db8::1", "trusted_port": "1"}, "trusted"),
+                         "[2001:db8::1]:1")
+        self.assertEqual(vpnlib.port_id({}, "trusted"), "")
 
     def test_ipv6_key_is_filename_safe(self):
         """IPv6 colons are replaced so the key is a valid file name."""
@@ -289,6 +470,84 @@ class TestSessions(Base):
         with open(path, "w") as f:
             json.dump(data, f)
         self.assertIsNone(vpnlib.pop_session("k", run_dir=self.dir))
+
+
+class FakePacket(dict):
+    """Stand-in for a pyrad packet: a dict of attribute -> value."""
+
+    def PwCrypt(self, password):
+        """pyrad obfuscates the password; the fake keeps it readable."""
+        return password
+
+    def AddAttribute(self, key, value):
+        """Repeatable attributes (Class) collect into a list."""
+        self.setdefault(key, []).append(value)
+
+
+def fake_pyrad(sent):
+    """Install fake pyrad modules that record every packet sent into `sent`."""
+    class Client:
+        """Fake pyrad.client.Client."""
+
+        def __init__(self, **kw):
+            """Accept and ignore the connection settings."""
+
+        def CreateAuthPacket(self, code, User_Name):
+            """A new Access-Request."""
+            return FakePacket({"User-Name": User_Name})
+
+        def CreateAcctPacket(self, User_Name):
+            """A new Accounting-Request."""
+            return FakePacket({"User-Name": User_Name})
+
+        def SendPacket(self, pkt):
+            """Record the packet; answer with an empty Access-Accept."""
+            sent.append(pkt)
+            return types.SimpleNamespace(code=2, keys=lambda: [])
+
+    packet = types.SimpleNamespace(AccessRequest=1, AccessAccept=2)
+    modules = {"pyrad": types.SimpleNamespace(packet=packet),
+               "pyrad.client": types.SimpleNamespace(Client=Client),
+               "pyrad.dictionary": types.SimpleNamespace(Dictionary=lambda path: None),
+               "pyrad.packet": packet}
+    return unittest.mock.patch.dict(sys.modules, modules)
+
+
+class TestRadius(Base):
+    """Attributes the hooks send (pyrad replaced by a fake)."""
+
+    SETTINGS = {"server": "x", "auth_port": 1812, "acct_port": 1813, "secret": "s", "timeout": 1,
+                "retries": 0, "nas_identifier": "openvpn", "message_authenticator": False}
+
+    def test_nas_port_id_in_auth_and_accounting(self):
+        """The same NAS-Port-Id goes into the Access-Request and the accounting packets."""
+        sent = []
+        with fake_pyrad(sent):
+            ok, _ = vpnlib.authenticate(self.SETTINGS, "alice", "pw", "203.0.113.5",
+                                        nas_port_id="203.0.113.5:51000")
+            vpnlib.accounting(self.SETTINGS, "Stop", "alice", "sid", framed_ip="10.8.1.2",
+                              nas_port_id="203.0.113.5:51000",
+                              stats={"bytes_received": 1, "bytes_sent": 2, "duration": 3})
+        self.assertTrue(ok)
+        self.assertEqual([p["NAS-Port-Id"] for p in sent], ["203.0.113.5:51000"] * 2)
+        self.assertEqual(sent[0]["NAS-Identifier"], "openvpn")
+        self.assertEqual(sent[1]["Acct-Status-Type"], "Stop")
+
+    def test_no_nas_port_id_without_one(self):
+        """radtest.py sends none, so FreeRADIUS leases nothing for it."""
+        sent = []
+        with fake_pyrad(sent):
+            vpnlib.authenticate(self.SETTINGS, "alice", "pw", "radtest")
+        self.assertNotIn("NAS-Port-Id", sent[0])
+
+    def test_dictionary_has_the_attributes(self):
+        """Every attribute the hooks send or read is in the pyrad dictionary."""
+        # openvpn/radius in the repo, /etc/openvpn/radius in the image: both
+        # next to the scripts directory.
+        with open(os.path.join(SCRIPTS, "..", "radius", "dictionary")) as f:
+            names = {line.split()[1] for line in f if line.startswith("ATTRIBUTE")}
+        for attr in ("NAS-Port-Id", "Framed-IP-Address", "Framed-IPv6-Address", "Framed-Pool"):
+            self.assertIn(attr, names)
 
 
 class TestClientConfig(Base):

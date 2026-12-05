@@ -17,6 +17,11 @@ done
 rm -rf "$RUN"
 mkdir -p "$RUN/sessions" "$RUN/tmp"
 
+# Pools come from MySQL (vpn_pools, vpn_pool_routes, vpn_settings): validate
+# them, write the snapshot the hooks read (/var/lib/vpn/pools.json) and fill
+# vpn_ippool, from which FreeRADIUS assigns the addresses. Waits for the
+# database; a bad pool table stops the container here.
+python3 "$SCRIPTS/vpnlib.py" sync-pools
 python3 "$SCRIPTS/vpnlib.py" check
 python3 "$SCRIPTS/vpnlib.py" write-settings
 

@@ -1,7 +1,10 @@
 #!/usr/bin/python3
-"""client-connect hook: assign the client an IP from its RADIUS group's pool.
+"""client-connect hook: give the client the addresses FreeRADIUS assigned.
 
 OpenVPN calls this once per session, after auth.py accepted the login.
+FreeRADIUS (sqlippool) already picked the addresses from the user's pool
+during authentication; this script checks them against the pool snapshot and
+pushes them with the pool's settings.
 
 Input:
     argv[1]          dynamic config file that OpenVPN reads back after we exit
@@ -13,7 +16,7 @@ Output:
 
 Because server.conf has no ifconfig-pool, this script is the only source of
 client addresses: refusing here guarantees that users without a valid pool
-never get on the network.
+or address never get on the network.
 """
 import os
 import sys
@@ -27,22 +30,41 @@ import vpnlib  # noqa: E402
 NAME = "connect"
 
 
+def free_radius_leases(username, session_id, port_id, peer, ip=None, ip6=None):
+    """Send an Accounting-Stop so FreeRADIUS frees the session's addresses now.
+
+    Used when the client is refused after FreeRADIUS assigned addresses;
+    otherwise they would stay leased until the lease expires. Failures are
+    only logged: the lease then expires on its own.
+    """
+    try:
+        vpnlib.accounting(vpnlib.load_settings(), "Stop", username, session_id,
+                          framed_ip=ip, framed_ip6=ip6, calling_station=peer,
+                          nas_port_id=port_id, stats={"bytes_received": 0, "bytes_sent": 0, "duration": 0})
+    except Exception as e:
+        vpnlib.log(NAME, f"Accounting-Stop (free addresses) failed for {username!r}: {e!r}")
+
+
 def main():
-    """Allocate an address for the connecting client; return the exit code.
+    """Set up the connecting client; return the exit code.
 
     Steps:
       1. pick up the RADIUS reply that auth.py saved for this ip:port
-      2. map its Framed-Pool to a pool (or default_pool), else refuse
-      3. lease a free IPv4 address in that pool, plus an IPv6 address if
-         the pool has a cidr6
-      4. write the client's config to argv[1]: addresses, pool routes plus
+      2. map its Framed-Pool to a pool in the snapshot, else refuse
+      3. check the assigned Framed-IP-Address (mandatory) and
+         Framed-IPv6-Address (dual-stack pools) against that pool
+      4. register the session locally (refused if an address is in use)
+      5. write the client's config to argv[1]: addresses, pool routes plus
          RADIUS Framed-Route / Framed-IPv6-Route values, DNS, session timeout
-      5. send Accounting-Start (failures are logged, never fatal)
+      6. send Accounting-Start (failures are logged, never fatal)
+    Refusals after step 2 also send an Accounting-Stop, which frees the
+    addresses in vpn_ippool at once.
     """
     env = os.environ
     out_file = sys.argv[1]
     username = env.get("common_name") or env.get("username") or ""
     peer = env.get("trusted_ip") or env.get("trusted_ip6") or "?"
+    port_id = vpnlib.port_id(env, "trusted")
 
     # No saved session means auth.py never accepted this ip:port, or the
     # acceptance is older than vpnlib.SESSION_MAX_AGE.
@@ -55,41 +77,56 @@ def main():
         vpnlib.log(NAME, f"refuse {username!r} from {peer}: username mismatch ({session['username']!r})")
         return 1
 
+    # Acct-Session-Id shared by Accounting-Start and -Stop; stored in the
+    # session registry so disconnect.py can reuse it.
+    session_id = uuid.uuid4().hex[:16]
     cfg = vpnlib.load_pools()
     attrs = session["attrs"]
     framed_pool = vpnlib.first(attrs.get("Framed-Pool"))
     pool = vpnlib.resolve_pool(cfg, framed_pool)
     if pool is None:
-        vpnlib.log(NAME, f"refuse {username!r}: Framed-Pool={framed_pool!r} unknown and no default_pool")
+        vpnlib.log(NAME, f"refuse {username!r}: Framed-Pool={framed_pool!r} is not a defined pool")
+        if attrs.get("Framed-IP-Address") or attrs.get("Framed-IPv6-Address"):
+            free_radius_leases(username, session_id, port_id, peer)
         return 1
 
-    # Acct-Session-Id shared by Accounting-Start and -Stop; stored in the lease
-    # so disconnect.py can reuse it.
-    session_id = uuid.uuid4().hex[:16]
+    def warn(msg):
+        """Log a non-fatal problem with this client's RADIUS reply."""
+        vpnlib.log(NAME, f"{username!r}: {msg}")
+
+    try:
+        # ip6 is None for IPv4-only pools.
+        ip, ip6 = vpnlib.assigned_addresses(cfg, pool, attrs, warn=warn)
+    except vpnlib.ConfigError as e:
+        vpnlib.log(NAME, f"refuse {username!r}: {e}")
+        free_radius_leases(username, session_id, port_id, peer)
+        return 1
+
     meta = {
         "username": username,
         "peer": f"{peer}:{env.get('trusted_port', '')}",
+        "port_id": port_id,
         "session_id": session_id,
         "class": attrs.get("Class", []),
         "start": int(time.time()),
     }
     try:
-        # ip6 is None for IPv4-only pools.
-        ip, ip6 = vpnlib.allocate(cfg, pool, meta)
-    except vpnlib.PoolExhausted as e:
+        vpnlib.register(pool, ip, ip6, meta)
+    except vpnlib.AddressConflict as e:
         vpnlib.log(NAME, f"refuse {username!r}: {e}")
+        # Not freed in vpn_ippool: the address belongs to the other session.
         return 1
 
     # If the config cannot be written the client is refused. OpenVPN still runs
     # client-disconnect, but without ifconfig_pool_remote_ip because no address
-    # was pushed, so disconnect.py can't find this lease. Give it back here.
+    # was pushed, so disconnect.py can't find this session. Clean up here.
     try:
         with open(out_file, "w") as f:
-            lines = vpnlib.build_client_config(
-                cfg, pool, ip, attrs, warn=lambda msg: vpnlib.log(NAME, f"{username!r}: {msg}"), ip6=ip6)
+            lines = vpnlib.build_client_config(cfg, pool, ip, attrs, warn=warn, ip6=ip6)
             f.write("\n".join(lines) + "\n")
     except Exception:
         vpnlib.release(ip)
+        free_radius_leases(username, session_id, port_id, peer, ip, ip6)
         raise
 
     vpnlib.log(NAME, f"{username!r} from {peer} -> pool {pool}, ip {ip}"
@@ -97,7 +134,8 @@ def main():
 
     try:
         vpnlib.accounting(vpnlib.load_settings(), "Start", username, session_id,
-                          framed_ip=ip, framed_ip6=ip6, calling_station=peer, class_hex=meta["class"])
+                          framed_ip=ip, framed_ip6=ip6, calling_station=peer, class_hex=meta["class"],
+                          nas_port_id=port_id)
     except Exception as e:  # accounting must never block a login
         vpnlib.log(NAME, f"Accounting-Start failed for {username!r}: {e!r}")
     return 0

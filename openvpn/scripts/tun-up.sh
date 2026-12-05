@@ -3,7 +3,8 @@
 #
 # Each pool is its own subnet with its own gateway on the server's tun0.
 # OpenVPN only configures one IPv4 and one IPv6 address itself (--ifconfig /
-# --ifconfig-ipv6, the first pools in pools.json); this adds all of them, so
+# --ifconfig-ipv6, the first pools of the snapshot that entrypoint.sh wrote
+# from MySQL); this adds all of them, so
 # the kernel has a connected route for every pool and answers on every
 # gateway. "replace" makes it idempotent (the first pools' addresses already
 # exist).
