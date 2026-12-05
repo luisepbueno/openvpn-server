@@ -104,9 +104,15 @@ docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
 - **In unlang, `reject` inside `post-auth` turns the reply into an Access-Reject.** The site uses that for users without a pool and for full pools.
 - **Clients without `explicit-exit-notify` keep their lease** until the server's ping timeout (about 120 s). The generated profile includes it.
 
+## Optional services
+
+- `mysql` and `freeradius` are compose profiles (`COMPOSE_PROFILES=mysql,freeradius` by default), so either can be replaced by an external server (`SQL_HOST`, `RADIUS_SERVER`). `openvpn`'s `depends_on` on them uses `required: false`, so keep that. Don't hard-code their container names or addresses outside compose, `clients.conf` and `host/vpn-routes.sh`. The protected list in `entrypoint.sh` resolves `RADIUS_SERVER`, so an external server is blocked for clients too.
+- `pki` is profile `tools`: never started by `up`.
+
 ## Container hardening (keep it)
 
 - The `openvpn` service runs `read_only` (tmpfs `/run`, `/tmp`), with `no-new-privileges` and `cap_drop: ALL` plus `NET_ADMIN`, `SETUID`, `SETGID`, `CHOWN`, `DAC_OVERRIDE`, `KILL`. Anything new that writes files must write under `/run`, `/tmp` or a mount. Anything that needs another capability must say why in the compose comment.
+- `freeradius` (`DAC_READ_SEARCH`, `SETUID`, `SETGID`), `mysql` (`CHOWN`, `DAC_OVERRIDE`, `SETUID`, `SETGID`) and `pki` (none) are hardened the same way: `read_only` with tmpfs for what they write, `no-new-privileges`, `cap_drop: ALL`. FreeRADIUS reads its config as root before switching to freerad, and parts of it are freerad-owned 0750, hence `DAC_READ_SEARCH`. MySQL runs with `--mysqlx=OFF --secure-file-priv=NULL`; a fresh `mysql/init/` run works under these settings (verified with a throwaway database).
 - `data/pki` is mounted read-only into `openvpn`. Only the `pki` service (profile `tools`) writes it.
 - The server image (Dockerfile target `server`) has no easy-rsa, openssl or ping. Tools go into the `tools` target, never the server.
 

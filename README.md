@@ -256,7 +256,7 @@ A new pool needs a row in `vpn_pools` and an OpenVPN restart first (see [Managin
 
 ### Database
 
-- **Bundled database (default, `COMPOSE_PROFILES=mysql`).** The `mysql` service is MySQL 8.4 on the private network, with no published port. Its data is in `data/mysql/`.
+- **Bundled database (default, `mysql` in `COMPOSE_PROFILES`).** The `mysql` service is MySQL 8.4 on the private network, with no published port. Its data is in `data/mysql/`.
   - On its first start (empty `data/mysql/`), it runs [mysql/init/](mysql/init/):
     - the FreeRADIUS schema;
     - [02-pools.sql](mysql/init/02-pools.sql): the pool tables, `vpn_ippool` and the `vpn_leases` view;
@@ -265,7 +265,7 @@ A new pool needs a row in `vpn_pools` and an OpenVPN restart first (see [Managin
     - the sample pools and users, if `SQL_SAMPLE_DATA=true`.
   - These scripts never run again. Later schema changes must be applied by hand (see [Upgrading the pool tables](#upgrading-the-pool-tables)).
 - **External MySQL / MariaDB:**
-  1. Comment out `COMPOSE_PROFILES` and set `SQL_HOST`, `SQL_PORT`, `SQL_DATABASE`, `SQL_USER`, `SQL_PASSWORD` and `SQL_OPENVPN_PASSWORD` in `.env`.
+  1. Remove `mysql` from `COMPOSE_PROFILES` and set `SQL_HOST`, `SQL_PORT`, `SQL_DATABASE`, `SQL_USER`, `SQL_PASSWORD` and `SQL_OPENVPN_PASSWORD` in `.env`.
   2. On the server, create the database and both users, load `01-schema.sql`, `02-pools.sql` and `02-vpn.sql`, and grant what [03-grants.sh](mysql/init/03-grants.sh) grants:
      - FreeRADIUS' user: `SELECT` on `radcheck`, `radreply`, `radgroupcheck`, `radgroupreply`, `radusergroup` and `nas`; `SELECT, INSERT, UPDATE` on `radacct`; `INSERT` on `radpostauth`; `SELECT, UPDATE` on `vpn_ippool`;
      - OpenVPN's user: `SELECT` on `vpn_pools`, `vpn_pool_routes` and `vpn_settings`; `SELECT, INSERT, UPDATE, DELETE` on `vpn_ippool`.
@@ -274,10 +274,13 @@ A new pool needs a row in `vpn_pools` and an OpenVPN restart first (see [Managin
 - **Accounting goes to `radacct`.** Each session's start, stop, duration, bytes, and IPv4 and IPv6 addresses are recorded there. Logins, both accepted and rejected, are recorded in `radpostauth`.
 
 **External RADIUS server instead of the bundled FreeRADIUS:**
-1. Set `RADIUS_SERVER=<host>` in `.env`.
-2. Remove the `freeradius` service and the `depends_on` entry that points to it. OpenVPN still needs the pool tables in MySQL.
-3. Register the Docker host's IP as a client on that server with the same `RADIUS_SECRET`. If the server is reached over IPv6, register the host's IPv6 address too.
-4. That server must return `Framed-Pool` and assign addresses from `vpn_ippool` like [freeradius/sqlippool](freeradius/sqlippool) does (`Framed-IP-Address`, `Framed-IPv6-Address`, keyed by `User-Name` and `NAS-Port-Id`), plus the optional route attributes.
+1. **In `.env`:** remove `freeradius` from `COMPOSE_PROFILES` (e.g. `COMPOSE_PROFILES=mysql`), and set `RADIUS_SERVER=<host>`, plus `RADIUS_AUTH_PORT` / `RADIUS_ACCT_PORT` if they aren't 1812 / 1813. Stop and remove the bundled one: `docker compose rm -sf freeradius`, then `docker compose up -d`.
+2. **Register this host as a client** on that server, with the same `RADIUS_SECRET`. Requests leave through Docker's outbound NAT, so they come from the Docker host's address, not the container's; if the server is reached over IPv6, register the host's IPv6 address too.
+3. **Allow UDP 1812 and 1813** from the host to the server on every firewall in between. Accounting matters: its Stop frees the session's addresses.
+4. **Configure it like the bundled one.** The server must use the same database as OpenVPN (`SQL_HOST`), because OpenVPN fills `vpn_ippool` there at startup and the server assigns addresses from it. For FreeRADIUS 3.2, use this project's [freeradius/default](freeradius/default) site, [freeradius/sql](freeradius/sql), [freeradius/sqlippool](freeradius/sqlippool) and [freeradius/ippool-queries.conf](freeradius/ippool-queries.conf). Another server must behave the same: return the group's `Framed-Pool` (and optional route attributes), assign `Framed-IP-Address` / `Framed-IPv6-Address` from `vpn_ippool` keyed by `User-Name` and `NAS-Port-Id`, renew the lease on re-authentication, free it on Accounting-Stop, and reject users without a pool or with a full pool.
+5. **VPN clients can't reach it:** OpenVPN resolves `RADIUS_SERVER` at startup and blocks its addresses for VPN clients, like the Docker network.
+
+`tests/e2e.sh` needs the bundled FreeRADIUS and database.
 
 ### Upgrading from pools.json
 
@@ -363,6 +366,7 @@ A client that disappears without saying goodbye (crash, network loss) is release
 ## Notes and limitations
 
 - **The server container is locked down.** It runs with a read-only root filesystem (only `/run` and `/tmp` are writable, in memory), `no-new-privileges`, and every Linux capability dropped except the six it needs (listed in `docker-compose.yml`). Its PKI mount is read-only. The server image holds only what the server runs: easy-rsa, openssl and ping live in a separate `tools` image (compose service `pki`, Dockerfile target `tools`), used by `init-pki.sh` and the e2e test clients. OpenVPN comes from Debian's package, so security fixes arrive with `docker compose build --pull`; compression is refused (`allow-compression no`).
+- **FreeRADIUS, MySQL and the `pki` tool container are locked down the same way:** read-only root filesystem, `no-new-privileges`, all capabilities dropped except the few each one needs to start and switch to its own user (listed with reasons in `docker-compose.yml`). FreeRADIUS and MySQL then run with no capabilities at all. MySQL also has its X Protocol listener (port 33060) turned off and file import/export disabled (`--secure-file-priv=NULL`), and its health check passes the root password through the environment rather than the command line.
 
 - **Authentication is deferred, so a slow RADIUS server stalls no tunnel.** OpenVPN is single-threaded and forwards no traffic while a hook script runs. `auth.py` therefore only checks the input, starts a background process and exits (code 2). That process asks RADIUS, which takes at most `RADIUS_TIMEOUT` × (`RADIUS_RETRIES` + 1), so 9 s by default, and then writes the decision into OpenVPN's `auth_control_file`. Accounting (Start and Stop) is sent from background processes too. A login that gets no decision fails after `hand-window` (60 s). The compose file runs the container with `init: true`, so these background processes are reaped when they end.
 - **A login that times out can leave an address leased.** If FreeRADIUS answers only after the hook gave up (e.g. it was stuck and then caught up on queued requests), it still assigns the addresses, and nobody uses them. They are freed when the lease expires (2 hours) or when openvpn restarts.

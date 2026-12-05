@@ -2,7 +2,7 @@
 # End-to-end test of a running stack, using the sample users, groups and
 # pools in the bundled MySQL (mysql/init/04-sample-data.sh).
 #
-# Needs the bundled database (COMPOSE_PROFILES=mysql) loaded with the sample
+# Needs the bundled FreeRADIUS and database (COMPOSE_PROFILES=mysql,freeradius) loaded with the sample
 # data (SQL_SAMPLE_DATA=true on its first start).
 #
 # Run on the Docker host, from the project directory, as a user that can run
@@ -180,7 +180,7 @@ echo "== preconditions"
 # The test clients run from the tools image (the server image has no ping).
 $DC --profile tools build pki >/dev/null 2>&1 || { echo "cannot build the tools image (docker compose --profile tools build pki)"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx openvpn || { echo "openvpn is not running (docker compose up -d)"; exit 1; }
-$DC ps --status running --services 2>/dev/null | grep -qx freeradius || { echo "freeradius is not running"; exit 1; }
+$DC ps --status running --services 2>/dev/null | grep -qx freeradius || { echo "the bundled freeradius is not running (COMPOSE_PROFILES=mysql,freeradius)"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx mysql || { echo "the bundled mysql is not running (COMPOSE_PROFILES=mysql)"; exit 1; }
 # Every pool's cidr / cidr6 needs its own return route (host/vpn-routes.sh up).
 for net in $(sql_root "SELECT cidr FROM vpn_pools"); do

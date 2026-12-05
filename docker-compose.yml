@@ -44,6 +44,8 @@ services:
       - "${VPN_PORT:-1194}:1194/udp"
     environment:
       RADIUS_SERVER: ${RADIUS_SERVER:-freeradius}
+      RADIUS_AUTH_PORT: ${RADIUS_AUTH_PORT:-1812}
+      RADIUS_ACCT_PORT: ${RADIUS_ACCT_PORT:-1813}
       RADIUS_SECRET: ${RADIUS_SECRET:?set RADIUS_SECRET in .env}
       NAS_IDENTIFIER: ${NAS_IDENTIFIER:-openvpn}
       VPN_PUBLIC_HOST: ${VPN_PUBLIC_HOST:-}
@@ -70,17 +72,41 @@ services:
       vpnnet:
         ipv4_address: 172.30.0.10
         ipv6_address: fd00:172:30::10
+    # Each only when its bundled service is enabled (COMPOSE_PROFILES).
     depends_on:
       freeradius:
         condition: service_started
-      # Only when the bundled database is enabled (COMPOSE_PROFILES=mysql).
+        required: false
       mysql:
         condition: service_healthy
         required: false
 
+  # Bundled RADIUS server. Enabled by COMPOSE_PROFILES=...,freeradius in .env;
+  # leave the profile out to use an external server (RADIUS_SERVER, README).
   freeradius:
     image: freeradius/freeradius-server:latest-3.2
+    profiles: ["freeradius"]
     restart: unless-stopped
+    # Hardening: FreeRADIUS starts as root, reads its configuration (parts
+    # of it are freerad-owned, mode 0750) and switches to freerad (uid 101):
+    #   DAC_READ_SEARCH  root reads freerad's config (read-only, unlike
+    #                    DAC_OVERRIDE)
+    #   SETUID, SETGID   the switch to freerad
+    # Its ports are above 1024. Read-only root filesystem; it only writes its
+    # PID file and (in debug setups) logs, in memory.
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_READ_SEARCH
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/freeradius:uid=101,gid=101,mode=0755
+      - /var/log/freeradius:uid=101,gid=101,mode=0750
     # RADIUS_DEBUG=true runs "-X": full per-request debug output, single-threaded.
     command:
       - sh
@@ -153,6 +179,29 @@ services:
     image: mysql:8.4
     profiles: ["mysql"]
     restart: unless-stopped
+    # Less to attack: no X Protocol listener (port 33060, unused here), and
+    # no file import/export (LOAD DATA INFILE / SELECT ... INTO OUTFILE).
+    command: ["mysqld", "--mysqlx=OFF", "--secure-file-priv=NULL"]
+    # Hardening: the image's entrypoint runs as root, fixes the ownership of
+    # the data directory and switches to mysql (uid 999):
+    #   CHOWN           chown data/mysql to mysql (first start)
+    #   DAC_OVERRIDE    root walks the mysql-owned data directory
+    #   SETUID, SETGID  the switch to mysql (gosu)
+    # Read-only root filesystem; the socket, PID file and temp files are in
+    # memory, the data in data/mysql.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/mysqld:uid=999,gid=999,mode=0755
     environment:
       MYSQL_DATABASE: ${SQL_DATABASE:-radius}
       MYSQL_USER: ${SQL_USER:-radius}
@@ -173,7 +222,9 @@ services:
     # Healthy once the real server answers on TCP (the temporary server that
     # runs mysql/init/ during the first start listens on the socket only).
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      # MYSQL_PWD, not -p: a password on the command line is visible to
+      # every process in the container (ps).
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -uroot --silent"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -197,6 +248,14 @@ services:
     image: local/openvpn-tools
     profiles: ["tools"]
     network_mode: none
+    # Runs as root on root-owned files only (data/pki): no capability needed.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
     volumes:
       - ./data/pki:/etc/openvpn/pki
 
