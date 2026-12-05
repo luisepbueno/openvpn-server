@@ -1,0 +1,80 @@
+services:
+  openvpn:
+    build: ./openvpn
+    image: local/openvpn-radius
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    ports:
+      - "${VPN_PORT:-1194}:1194/udp"
+    environment:
+      RADIUS_SERVER: ${RADIUS_SERVER:-freeradius}
+      RADIUS_SECRET: ${RADIUS_SECRET:?set RADIUS_SECRET in .env}
+      NAS_IDENTIFIER: ${NAS_IDENTIFIER:-openvpn}
+      VPN_PUBLIC_HOST: ${VPN_PUBLIC_HOST:-}
+      VPN_PORT: ${VPN_PORT:-1194}
+    # File mounts use create_host_path: false. Otherwise Docker silently creates
+    # an empty root-owned *directory* when the source file is missing.
+    volumes:
+      - ./data/pki:/etc/openvpn/pki
+      - type: bind
+        source: ./openvpn/pools.json
+        target: /etc/openvpn/pools.json
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      vpnnet:
+        ipv4_address: 172.30.0.10
+    depends_on:
+      - freeradius
+
+  freeradius:
+    image: freeradius/freeradius-server:latest-3.2
+    restart: unless-stopped
+    # RADIUS_DEBUG=true runs "-X": full per-request debug output, single-threaded.
+    command:
+      - sh
+      - -c
+      - |
+        BIN=$$(command -v freeradius || command -v radiusd)
+        case "$${RADIUS_DEBUG}" in
+          1|true|yes) echo "RADIUS_DEBUG enabled: running $$BIN -X"; exec "$$BIN" -X ;;
+          *) exec "$$BIN" -f -l stdout ;;
+        esac
+    environment:
+      RADIUS_SECRET: ${RADIUS_SECRET:?set RADIUS_SECRET in .env}
+      RADIUS_DEBUG: ${RADIUS_DEBUG:-false}
+    # FreeRADIUS reads these as user "freerad": the host files must be
+    # world-readable (mode 644).
+    volumes:
+      - type: bind
+        source: ./freeradius/clients.conf
+        target: /etc/freeradius/clients.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./freeradius/authorize
+        target: /etc/freeradius/mods-config/files/authorize
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      vpnnet:
+        ipv4_address: 172.30.0.20
+    # No published ports: only reachable from the compose network.
+
+networks:
+  vpnnet:
+    # Fixed bridge name, so the host's return route for the VPN clients
+    # (host/vpn-routes.sh) can name the interface.
+    driver_opts:
+      com.docker.network.bridge.name: br-vpn
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

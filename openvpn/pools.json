@@ -1,0 +1,22 @@
+{
+  "supernet": "10.8.0.0/16",
+  "gateway": "10.8.0.1",
+  "default_pool": null,
+  "pools": {
+    "staff": {
+      "cidr": "10.8.1.0/24",
+      "redirect_gateway": true,
+      "dns": ["1.1.1.1", "9.9.9.9"]
+    },
+    "contractors": {
+      "cidr": "10.8.2.0/24",
+      "redirect_gateway": false,
+      "push_routes": ["192.168.50.0/24"]
+    },
+    "admins": {
+      "cidr": "10.8.10.0/24",
+      "redirect_gateway": true,
+      "dns": ["1.1.1.1"]
+    }
+  }
+}

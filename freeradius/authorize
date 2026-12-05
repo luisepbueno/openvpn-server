@@ -1,0 +1,29 @@
+# Sample users for testing (FreeRADIUS "files" module).
+# The only contract with the VPN is: an Access-Accept carries Framed-Pool
+# set to one of the pool names in openvpn/pools.json.
+# Optional reply attributes:
+#   Framed-Route     route pushed to the client, one attribute per route
+#                    ("<prefix>/<len> [<gateway> <metric>]"; only the prefix
+#                    is used). Use "+=" to send several.
+#   Session-Timeout  disconnects the session after that many seconds.
+#   Class            echoed back in accounting.
+#
+# For production, replace this with SQL/LDAP and return Framed-Pool and
+# Framed-Route per group, e.g. via radgroupreply (SQL).
+
+alice	Cleartext-Password := "alice-password"
+	Framed-Pool = "staff",
+	Framed-Route += "10.255.255.1/32"
+
+bob	Cleartext-Password := "bob-password"
+	Framed-Pool = "contractors",
+	Framed-Route += "10.255.255.1/32",
+	Session-Timeout = 28800
+
+carol	Cleartext-Password := "carol-password"
+	Framed-Pool = "admins",
+	Framed-Route += "10.255.255.1/32",
+	Class = "admins"
+
+# Authenticates but has no pool: refused at connect unless default_pool is set.
+dave	Cleartext-Password := "dave-password"

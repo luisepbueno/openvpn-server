@@ -1,0 +1,65 @@
+# AGENTS.md
+
+This file is for coding agents working in this repository. The user-facing docs are in [README.md](README.md).
+
+## What this is
+
+One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP port. Users authenticate against FreeRADIUS with a username and password. The RADIUS reply attribute `Framed-Pool` picks the user's subnet, a /24 slice of the `supernet` defined in `openvpn/pools.json`. `Framed-Route` attributes add routes to the client. VPN traffic is routed **without NAT** to an upstream firewall (OPNsense in production), which enforces the policy. The container enforces only client isolation and protects its own Docker network. The container image is `debian:trixie-slim`. The host can be any Linux machine that runs Docker, so keep `README.md` host-agnostic and put host-specific setup in `docs/host-*.md` (for example [docs/host-ubuntu-26.04.md](docs/host-ubuntu-26.04.md)).
+
+## Code map
+
+- `openvpn/scripts/vpnlib.py` holds all the shared logic: loading and validating `pools.json`, the lease store, the hand-off from auth to connect, and the RADIUS calls through `pyrad`. It also has a CLI (`check`, `server-args`, `write-settings`, `leases`) that `entrypoint.sh` uses.
+- `openvpn/scripts/auth.py`, `connect.py` and `disconnect.py` are the OpenVPN hooks. Keep them thin and put the logic in `vpnlib.py`.
+- `openvpn/scripts/nft-gen.py` builds the nftables ruleset (client isolation and the deny list, no NAT).
+- `host/vpn-routes.sh` and `host/vpn-routes.service` set up the host-side routing: the return route to the VPN supernet via the container on bridge `br-vpn`, plus an optional policy route to `UPLINK_GATEWAY`. This is the only code that runs on the host.
+- `openvpn/entrypoint.sh` validates the config, writes `/run/openvpn/settings.json`, loads nftables, and execs `openvpn` with `--ifconfig` taken from `pools.json`.
+- `openvpn/server.conf` is the static OpenVPN config.
+- `openvpn/radius/dictionary` is the minimal RADIUS dictionary for `pyrad`. Any new attribute you use must be added here.
+- `freeradius/` holds the test RADIUS config and sample users.
+
+## Invariants (do not break)
+
+- **`pools.json` is the single source of truth** for the subnets and the gateway. Don't hard-code addresses in `server.conf` or in the scripts. `host/vpn-routes.sh` also reads the supernet from it.
+- **No `server` or `ifconfig-pool` directive in `server.conf`.** Addresses come only from `client-connect`. A user without a valid pool must be refused (fail-closed).
+- **`ifconfig-push` uses the supernet netmask,** not the pool's /24. Otherwise clients can't reach the gateway.
+- **Leases are keyed by the VPN IP.** `disconnect.py` finds a lease through `ifconfig_pool_remote_ip`.
+- **The auth → connect hand-off is keyed by the client's real `ip_port`.** `auth.py` sees `untrusted_*` and `connect.py` sees `trusted_*`.
+- **The hooks run as `nobody` and don't inherit the container env.** They read settings from `/run/openvpn/settings.json`, never from env vars.
+- **Accounting failures must never block a login or logout.** Log them and carry on.
+- **`pyrad` is imported lazily** inside the RADIUS functions, so the tests run without it.
+- **Hook scripts log to stderr** through `vpnlib.log()`, which ends up in `docker compose logs openvpn`.
+- **Client isolation is absolute.** Clients never reach each other, neither through tun0 → tun0 nor hairpinned through the upstream network (traffic arriving from outside with a VPN source address). Both drop rules must stay before the accept rules in `nft-gen.py`. Don't reintroduce exceptions such as `peers`.
+- **No NAT for VPN traffic.** The upstream firewall must see real client addresses, so don't add masquerading in the container or on the host. Per-group traffic policy belongs upstream. `load_pools` rejects the removed `allow`/`peers` keys on purpose.
+- **`Framed-Route` values never refuse a login.** Bad, default (`0.0.0.0/0`) and supernet-overlapping routes are skipped with a warning (`vpnlib.client_routes`).
+- **The Docker bridge is named `br-vpn` and the container's address is fixed (`172.30.0.10`).** `host/vpn-routes.sh` depends on both.
+
+## Testing
+
+```sh
+python -m unittest discover -s openvpn/tests -v        # any OS; fcntl is stubbed on Windows
+docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
+```
+
+- Use only the stdlib `unittest`. Don't add pytest or other test dependencies.
+- Changes to the allocation or lease logic need a test in `openvpn/tests/test_vpnlib.py`. The concurrency test runs only on Linux.
+- Changes to the firewall need an assertion on the output of `nft-gen.build_ruleset()`, including the rule order.
+- `tests/e2e.sh` is the end-to-end test. Run it on the Docker host against a running stack with the sample users and pools. It covers RADIUS, address assignment, isolation, disconnect and accounting. Run it after any change to the hooks, `server.conf`, `pools.json` handling, the firewall or compose, and extend it when you add behaviour.
+
+## Operational pitfalls (learned on a real deployment)
+
+- **`docker compose run` for the `openvpn` service fails while the stack is up** (`Address already in use`), because the service has a fixed IP. Use `docker compose exec` once it is running. `run --no-deps` is only for `init-pki.sh`, before the first `up`.
+- **Use `exec -T` when redirecting output** (e.g. `make-profile.sh > client.ovpn`). Otherwise Docker allocates a TTY and the output gets CRLF line endings.
+- **Single-file bind mounts use `create_host_path: false`.** Without it, a missing source file makes Docker create an empty root-owned directory, which then breaks FreeRADIUS and OpenVPN in confusing ways. Keep that setting on any new file mount.
+- **FreeRADIUS reads its mounted files as `freerad`**, so they must be world-readable (644) on the host.
+- **On a hardened host, `/opt/vpn` is root-only (750),** so run compose commands as root.
+- **Scripting over SSH:** when piping a script into `ssh … bash -s`, give `docker`/`docker compose` commands `</dev/null`, or they swallow the rest of the script from stdin.
+- **OpenVPN runs `client-disconnect` even for clients that `client-connect` refused,** but without `ifconfig_pool_remote_ip`. `disconnect.py` must keep tolerating that.
+- **Clients without `explicit-exit-notify` keep their lease** until the server's ping timeout (about 120 s). The generated profile includes it.
+
+## Conventions
+
+- Python 3 stdlib plus `pyrad` only. Shell scripts are POSIX `sh` (`#!/bin/sh`, `set -eu`), not bash.
+- Every Python function, method and class has a docstring that says what it does and why. Non-obvious choices get an inline comment. Each hook script's module docstring lists the OpenVPN inputs and outputs it relies on.
+- Use LF line endings (`.gitattributes`). The Dockerfile also strips CR, but don't depend on that.
+- Secrets live only in `.env`, which is git-ignored, as are `data/` (PKI) and `*.ovpn`. Never commit them or put them in logs.
+- When behaviour or configuration changes, update `README.md`, and this file too if an invariant changes.
