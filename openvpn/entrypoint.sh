@@ -29,13 +29,15 @@ python3 "$SCRIPTS/vpnlib.py" write-settings
 # client addresses and enforces policy). VPN clients can never reach the
 # container's own Docker network (where FreeRADIUS lives), IPv4 and IPv6, or
 # the RADIUS server, even when it is external.
-DENY=""
-for net in $(ip -4 route show dev eth0 scope link | awk '{print $1}')            $(ip -6 route show dev eth0 proto kernel | awk '$1 !~ /^fe80:/ {print $1}'); do
-    DENY="$DENY --deny $net"
-done
 # All addresses of the RADIUS server; skip IPv4-mapped IPv6 duplicates.
 RADIUS_IPS=$(getent ahosts "${RADIUS_SERVER:-freeradius}" | awk '$1 !~ /^::ffff:/ {print $1}' | sort -u) || true
-for ip in $RADIUS_IPS; do DENY="$DENY --deny $ip"; done
+PROTECTED="$(ip -4 route show dev eth0 scope link | awk '{print $1}')
+$(ip -6 route show dev eth0 proto kernel | awk '$1 !~ /^fe80:/ {print $1}')
+$RADIUS_IPS"
+# Saved for vpn-pool.py, which checks new pools against the same list.
+echo "$PROTECTED" | grep . > "$RUN/protected" || true
+DENY=""
+for net in $PROTECTED; do DENY="$DENY --deny $net"; done
 # shellcheck disable=SC2086
 python3 "$SCRIPTS/nft-gen.py" $DENY > "$RUN/ruleset.nft"
 nft -f "$RUN/ruleset.nft"

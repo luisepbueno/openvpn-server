@@ -65,6 +65,9 @@ def build_ruleset(cfg, deny=()):
     The script starts with "table ... / delete table ..." so loading it twice
     replaces the old ruleset instead of failing or duplicating rules.
     """
+    # A pool inside a protected network (e.g. the Docker network) could never
+    # work and would undermine the deny rules: refuse to start.
+    vpnlib.check_protected(cfg, deny)
     # (nft address keyword, "{ pool, pool }" set, denied networks) per family in use.
     families = []
     for fam, version in (("ip", 4), ("ip6", 6)):
@@ -72,12 +75,6 @@ def build_ruleset(cfg, deny=()):
         if not nets:
             continue
         denied = [d for d in deny if ipaddress.ip_network(d).version == version]
-        # A pool inside a protected network (e.g. the Docker network) could
-        # never work and would undermine the deny rules: refuse to start.
-        for d in denied:
-            for net in nets:
-                if net.overlaps(ipaddress.ip_network(d)):
-                    raise vpnlib.ConfigError(f"pool {net} overlaps the protected network {d}")
         families.append((fam, _set([str(n) for n in nets]), denied))
 
     fwd = [

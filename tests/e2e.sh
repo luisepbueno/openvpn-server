@@ -41,6 +41,8 @@ FAILS=0
 cleanup() {
     for u in alice bob carol dave; do docker rm -f "$PREFIX-$u" >/dev/null 2>&1; done
     docker network rm "$NET" >/dev/null 2>&1
+    # The pool-admin section's temporary pool, if a check failed midway.
+    sql_root "DELETE FROM vpn_pools WHERE name = 'e2etest'" >/dev/null 2>&1
     rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -328,6 +330,25 @@ check "... keeps her IPv4 address"             sh -c "[ \"\$1\" = \"\$2\" ]" _ "
 check "... keeps her IPv6 address"             sh -c "[ \"\$1\" = \"\$2\" ]" _ "$(vpn_ip6 alice)" "$A6"
 check "... and holds exactly her two leases"   sh -c "[ \"\$1\" = 2 ]" _ "$(lease_count alice)"
 check "... which are still hers in vpn_ippool" leased alice 6 "$A6"
+
+echo "== pool admin tool (host/vpn-pool.sh), without applying"
+# Adds a temporary pool, checks it is validated and reported as pending, and
+# removes it again; openvpn is not restarted, so no client notices.
+POOL="sh host/vpn-pool.sh"
+pool_listed() { $POOL list </dev/null | grep -q "^e2etest .*$1"; }
+check "add a pool with flags"                    $POOL add e2etest --cidr 10.99.0.0/24 --cidr6 2001:db8:99::/64 --dns "10.99.0.53 2001:db8:99::53" --domain e2e.example.com --route 192.168.99.0/24
+check "... stored with its gateways and settings" sh -c "[ \"\$1\" = '10.99.0.1 2001:db8:99::1 0' ] && [ \"\$2\" = 2 ]" _ \
+      "$(sql_root "SELECT CONCAT_WS(' ', gateway, gateway6, redirect_gateway) FROM vpn_pools WHERE name = 'e2etest'")" \
+      "$(sql_root "SELECT COUNT(*) FROM vpn_settings WHERE pool_name = 'e2etest'")"
+check "... listed as waiting for a restart"      pool_listed "new: restart openvpn"
+check "... while the running pools stay active"  sh -c "$POOL list </dev/null | grep -q '^staff .*active'"
+check "a duplicate name is refused"              not $POOL add e2etest --cidr 10.98.0.0/24
+check "an overlapping pool is refused"           not $POOL add e2eover --cidr 10.99.0.128/25
+check "a pool in the Docker network is refused"  not $POOL add e2eover --cidr 172.30.0.64/28
+check "... and nothing was written"              sh -c "[ \"\$1\" = 0 ]" _ "$(sql_root "SELECT COUNT(*) FROM vpn_pools WHERE name = 'e2eover'")"
+check "a pool used by a group can't be removed"  not $POOL remove staff
+check "remove the temporary pool"                $POOL remove e2etest
+check "... gone, with its settings and routes"   sh -c "[ \"\$1\" = 0 ]" _ "$(sql_root "SELECT (SELECT COUNT(*) FROM vpn_pools WHERE name = 'e2etest') + (SELECT COUNT(*) FROM vpn_settings WHERE pool_name = 'e2etest') + (SELECT COUNT(*) FROM vpn_pool_routes WHERE pool_name = 'e2etest')")"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "$FAILS CHECK(S) FAILED"; fi

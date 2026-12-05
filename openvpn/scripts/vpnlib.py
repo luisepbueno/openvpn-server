@@ -49,6 +49,8 @@ import time
 POOLS_FILE = os.environ.get("VPN_POOLS_FILE", "/var/lib/vpn/pools.json")
 RUN_DIR = os.environ.get("VPN_RUN_DIR", "/run/openvpn")
 DICTIONARY = os.environ.get("VPN_RADIUS_DICT", "/etc/openvpn/radius/dictionary")
+# Networks VPN clients may never reach, one per line (written by entrypoint.sh).
+PROTECTED_FILE = os.path.join(RUN_DIR, "protected")
 
 # How long (seconds) an Access-Accept saved by auth.py stays valid while it
 # waits for client-connect. Older entries are treated as missing and pruned.
@@ -273,6 +275,22 @@ def pool_networks(cfg, version):
     """
     key = "network" if version == 4 else "network6"
     return [p[key] for p in cfg["pools"].values() if p[key] is not None]
+
+
+def check_protected(cfg, protected):
+    """Raise ConfigError if any pool overlaps a protected network.
+
+    protected are the networks VPN clients may never reach: the container's
+    Docker network and the RADIUS server (entrypoint.sh works them out and
+    saves them in PROTECTED_FILE). A pool inside one could never work and
+    would undermine the firewall's deny rules. Used by nft-gen.py at startup
+    and by vpn-pool.py before it adds a pool.
+    """
+    for d in protected:
+        d = ipaddress.ip_network(d, strict=False)
+        for net in pool_networks(cfg, d.version):
+            if net.overlaps(d):
+                raise ConfigError(f"pool {net} overlaps the protected network {d}")
 
 
 def tun_addresses(cfg):
@@ -962,27 +980,30 @@ def plan_ippool(cfg, rows):
     return delete, inserts
 
 
-def sql_connect(env, wait=None):
+def sql_connect(env, wait=None, user_var="SQL_OPENVPN_USER", password_var="SQL_OPENVPN_PASSWORD",
+                default_user="vpn_openvpn"):
     """Connect to the pool database with the SQL_* settings from env.
 
-    SQL_HOST (default mysql), SQL_PORT (3306), SQL_DATABASE (radius),
-    SQL_OPENVPN_USER (vpn_openvpn) and SQL_OPENVPN_PASSWORD (required).
+    SQL_HOST (default mysql), SQL_PORT (3306), SQL_DATABASE (radius), and the
+    account from user_var / password_var: by default OpenVPN's own
+    (SQL_OPENVPN_USER, default vpn_openvpn; SQL_OPENVPN_PASSWORD, required).
+    The pool admin tool passes the admin account's variables instead.
     Retries for up to `wait` seconds (SQL_WAIT, default 60) while the server
     is unreachable, e.g. still starting; then raises ConfigError, and the
     container exits so Docker restarts it.
     """
     import pymysql
 
-    password = env.get("SQL_OPENVPN_PASSWORD")
+    password = env.get(password_var)
     if not password:
-        raise ConfigError("SQL_OPENVPN_PASSWORD is not set")
+        raise ConfigError(f"{password_var} is not set")
     wait = int(env.get("SQL_WAIT", "60")) if wait is None else wait
     deadline = time.monotonic() + wait
     while True:
         try:
             return pymysql.connect(
                 host=env.get("SQL_HOST", "mysql"), port=int(env.get("SQL_PORT", "3306")),
-                user=env.get("SQL_OPENVPN_USER", "vpn_openvpn"), password=password,
+                user=env.get(user_var) or default_user, password=password,
                 database=env.get("SQL_DATABASE", "radius"), connect_timeout=5, autocommit=False)
         except pymysql.err.OperationalError as e:
             if time.monotonic() >= deadline:
@@ -1008,6 +1029,24 @@ def write_snapshot(raw, path=None):
     os.replace(tmp, path)
 
 
+def read_pools_raw(cur):
+    """Read the pool tables with a DB-API cursor; return the raw definitions.
+
+    The result is pools_from_rows()' format, not yet validated. Used by the
+    startup sync and by the pool admin tool (vpn-pool.py), so both see the
+    tables the same way.
+    """
+    cur.execute("SELECT pool_name, name, value FROM vpn_settings ORDER BY pool_name, name")
+    setting_rows = cur.fetchall()
+    cur.execute("SELECT name, cidr, gateway, cidr6, gateway6, redirect_gateway "
+                "FROM vpn_pools ORDER BY name")
+    cols = [d[0] for d in cur.description]
+    pool_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    cur.execute("SELECT pool_name, prefix FROM vpn_pool_routes ORDER BY id")
+    route_rows = cur.fetchall()
+    return pools_from_rows(setting_rows, pool_rows, route_rows)
+
+
 def sync_pools(conn, path=None):
     """Read and validate the pool tables, write the snapshot, fill vpn_ippool.
 
@@ -1017,15 +1056,7 @@ def sync_pools(conn, path=None):
     written) if the pool tables are invalid.
     """
     with conn.cursor() as cur:
-        cur.execute("SELECT pool_name, name, value FROM vpn_settings ORDER BY pool_name, name")
-        setting_rows = cur.fetchall()
-        cur.execute("SELECT name, cidr, gateway, cidr6, gateway6, redirect_gateway "
-                    "FROM vpn_pools ORDER BY name")
-        cols = [d[0] for d in cur.description]
-        pool_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-        cur.execute("SELECT pool_name, prefix FROM vpn_pool_routes ORDER BY id")
-        route_rows = cur.fetchall()
-        raw = pools_from_rows(setting_rows, pool_rows, route_rows)
+        raw = read_pools_raw(cur)
         cfg = parse_pools(raw)
 
         cur.execute("SELECT id, pool_name, family, address FROM vpn_ippool FOR UPDATE")

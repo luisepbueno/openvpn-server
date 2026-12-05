@@ -757,5 +757,195 @@ class TestNft(Base):
         self.assertNotIn("{ }", nftgen.build_ruleset(self.cfg))
 
 
+# vpn-pool.py has a dash in its name too.
+spec = importlib.util.spec_from_file_location("vpnpool", os.path.join(SCRIPTS, "vpn-pool.py"))
+vpnpool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(vpnpool)
+
+
+class PoolAdminCursor(FakeCursor):
+    """FakeCursor plus the statements vpn-pool.py sends (groups, leases, writes)."""
+
+    def execute(self, sql, args=None):
+        """Record writes in db["writes"]; answer the admin tool's SELECTs."""
+        if sql.startswith(("INSERT", "DELETE FROM vpn_pools")):
+            self.db.setdefault("writes", []).append((sql.split(" (")[0], args))
+        elif sql.startswith("SELECT DISTINCT groupname"):
+            self.result = [(g,) for g, pool in self.db.get("groups", []) if pool == args[0]]
+        elif sql.startswith("SELECT pool_name, COUNT(*) FROM vpn_leases"):
+            self.result = []
+        else:
+            super().execute(sql, args)
+
+
+class PoolAdminConn(FakeConn):
+    """FakeConn handing out PoolAdminCursors."""
+
+    def cursor(self):
+        """A new admin cursor on the same data."""
+        return PoolAdminCursor(self.db)
+
+    def close(self):
+        """Nothing to close."""
+
+
+class TestPoolAdmin(Base):
+    """vpn-pool.py: building, validating and writing new pools."""
+
+    EXISTING = {"pools": {
+        "staff": {"cidr": "10.8.1.0/24", "gateway": "10.8.1.1", "cidr6": "2001:db8:8:1::/64",
+                  "gateway6": "2001:db8:8:1::1", "push_routes": [], "dns": [], "domain": None},
+    }}
+
+    def test_new_pool_fills_default_gateways(self):
+        """Gateways default to the first address, and are stored explicitly."""
+        p = vpnpool.new_pool_raw("10.30.0.0/24", cidr6="2001:db8:30::/64", dns=["10.30.0.53 2001:db8:30::53"])
+        self.assertEqual(p["gateway"], "10.30.0.1")
+        self.assertEqual(p["gateway6"], "2001:db8:30::1")
+        self.assertEqual(p["dns"], ["10.30.0.53", "2001:db8:30::53"])
+        self.assertNotIn("redirect_gateway", p)
+        self.assertTrue(vpnpool.new_pool_raw("10.30.0.0/24", full_tunnel=True)["redirect_gateway"])
+
+    def test_new_pool_bad_cidr(self):
+        """A malformed subnet is a ConfigError, not a traceback."""
+        with self.assertRaises(vpnlib.ConfigError):
+            vpnpool.new_pool_raw("10.30.0.300/24")
+
+    def test_validate_accepts_independent_pool(self):
+        """A pool from an unrelated range validates against the existing ones."""
+        cfg = vpnpool.validate_new(self.EXISTING, "support", vpnpool.new_pool_raw("172.20.5.0/24"))
+        self.assertIn("support", cfg["pools"])
+
+    def test_validate_rejects(self):
+        """Duplicate names, overlaps, protected networks, IPv6 resolvers on IPv4-only pools, bad sizes."""
+        cases = [
+            ("staff", vpnpool.new_pool_raw("10.30.0.0/24")),                       # duplicate name
+            ("support", vpnpool.new_pool_raw("10.8.1.128/25")),                    # overlaps staff
+            ("support", vpnpool.new_pool_raw("10.30.0.0/24", cidr6="2001:db8:8:1::/64")),  # IPv6 overlap
+            ("support", vpnpool.new_pool_raw("10.30.0.0/24", dns="2001:db8::53")),  # IPv6 dns, IPv4-only
+            ("support", vpnpool.new_pool_raw("10.0.0.0/8")),                       # larger than /16
+            ("support", vpnpool.new_pool_raw("10.30.0.0/24", gateway="10.31.0.1")),  # gateway outside
+        ]
+        for name, pool in cases:
+            with self.subTest(name=name, pool=pool), self.assertRaises(vpnlib.ConfigError):
+                vpnpool.validate_new(self.EXISTING, name, pool)
+        with self.assertRaises(vpnlib.ConfigError):
+            vpnpool.validate_new(self.EXISTING, "support", vpnpool.new_pool_raw("172.30.0.0/28"),
+                                 protected=["172.30.0.0/24"])
+
+    def test_check_protected(self):
+        """check_protected() rejects a pool overlapping a protected network, of either family."""
+        vpnlib.check_protected(self.cfg, ["172.30.0.0/24", "fd00:172:30::/64"])
+        with self.assertRaises(vpnlib.ConfigError):
+            vpnlib.check_protected(self.cfg, ["10.8.0.0/16"])
+        with self.assertRaises(vpnlib.ConfigError):
+            vpnlib.check_protected(self.cfg, ["2001:db8:8::/48"])
+
+    def test_insert_pool(self):
+        """A pool becomes one vpn_pools row, its routes and its settings."""
+        db = {"log": []}
+        pool = vpnpool.new_pool_raw("10.30.0.0/24", full_tunnel=True, dns="10.30.0.53",
+                                    domain="support.example.com", routes=["192.168.60.0/24"])
+        vpnpool.insert_pool(PoolAdminCursor(db), "support", pool)
+        self.assertEqual(db["writes"], [
+            ("INSERT INTO vpn_pools", ("support", "10.30.0.0/24", "10.30.0.1", None, None, 1)),
+            ("INSERT INTO vpn_pool_routes", ("support", "192.168.60.0/24")),
+            ("INSERT INTO vpn_settings", ("support", "10.30.0.53")),
+            ("INSERT INTO vpn_settings", ("support", "support.example.com")),
+        ])
+
+    def test_inserted_pool_reads_back_unchanged(self):
+        """What insert_pool writes, read_pools_raw reads back as "active" (no false "changed")."""
+        pool = vpnpool.new_pool_raw("10.30.0.0/24", cidr6="2001:db8:30::/64", dns="10.30.0.53",
+                                    routes=["192.168.60.0/24"])
+        row = {"name": "support", "cidr": pool["cidr"], "gateway": pool["gateway"], "cidr6": pool["cidr6"],
+               "gateway6": pool["gateway6"], "redirect_gateway": 0}
+        raw = vpnlib.pools_from_rows([("support", "dns", "10.30.0.53")], [row],
+                                     [("support", "192.168.60.0/24")])
+        self.assertEqual(raw["pools"]["support"], pool)
+        self.assertEqual(vpnpool.pool_status("support", raw["pools"]["support"], {"support": pool}), "active")
+
+    def test_pool_status(self):
+        """New and changed pools are flagged until openvpn restarts."""
+        p = self.EXISTING["pools"]["staff"]
+        self.assertEqual(vpnpool.pool_status("staff", p, {}), "new: restart openvpn")
+        self.assertEqual(vpnpool.pool_status("staff", p, {"staff": p}), "active")
+        self.assertEqual(vpnpool.pool_status("staff", p, {"staff": {**p, "domain": "x.example"}}),
+                         "changed: restart openvpn")
+
+    def test_interactive_add_rechecks_each_answer(self):
+        """Interactive add asks again at once for a bad answer, with the reason."""
+        answers = iter([
+            "staff", "support",                       # duplicate name, then a new one
+            "10.8.1.0/25", "172.30.0.0/28", "10.30.0.0/24",  # overlap, protected, ok
+            "10.30.0.0/24", "10.31.0.1", "",          # malformed gateway, outside, default
+            "2001:db8:8:1::/64", "2001:db8:30::/64",  # IPv6 overlap, ok
+            "",                                       # default gateway6
+            "n",                                      # split tunnel
+            "10.30.0.53 2001:db8:30::53",
+            "bad domain!", "support.example.com",
+            "0.0.0.0/0 x", "192.168.60.0/24",         # bad route, ok
+            "y",                                      # confirm
+        ])
+        out = io.StringIO()
+        with unittest.mock.patch("builtins.input", lambda prompt="": next(answers)), \
+                contextlib.redirect_stdout(out):
+            name, pool = vpnpool.interactive_add(self.EXISTING, ["172.30.0.0/24"])
+        self.assertEqual(name, "support")
+        self.assertEqual(pool, vpnpool.new_pool_raw(
+            "10.30.0.0/24", "10.30.0.1", "2001:db8:30::/64", "2001:db8:30::1", False,
+            "10.30.0.53 2001:db8:30::53", "support.example.com", ["192.168.60.0/24"]))
+        self.assertEqual(next(answers, None), None)
+        self.assertEqual(out.getvalue().count("\n  "), 8 + 6)  # 8 rejections + 6 summary detail lines
+
+    def run_main(self, argv, db):
+        """Run vpn-pool.py's main() against a fake database; return (code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(vpnlib, "sql_connect", lambda *a, **k: PoolAdminConn(db)), \
+                unittest.mock.patch.object(vpnlib, "PROTECTED_FILE", os.path.join(self.dir, "protected")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = vpnpool.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def admin_db(self):
+        """A fake database with two pools; group "staff" uses pool "staff"."""
+        return {"log": [], "settings": [], "routes": [], "ippool": [], "groups": [("staff", "staff")],
+                "pools": [{"name": "staff", "cidr": "10.8.1.0/24", "gateway": "10.8.1.1"},
+                          {"name": "spare", "cidr": "10.9.0.0/24", "gateway": "10.9.0.1"}]}
+
+    def test_main_add(self):
+        """add <name> --cidr writes the pool; an overlapping one writes nothing."""
+        db = self.admin_db()
+        code, out, _ = self.run_main(["add", "support", "--cidr", "10.30.0.0/24", "--dns", "10.30.0.53"], db)
+        self.assertEqual(code, 0)
+        self.assertIn("added pool support", out)
+        self.assertEqual([w[0] for w in db["writes"]], ["INSERT INTO vpn_pools", "INSERT INTO vpn_settings"])
+        db = self.admin_db()
+        code, _, err = self.run_main(["add", "support", "--cidr", "10.9.0.0/25"], db)
+        self.assertEqual(code, 1)
+        self.assertIn("nothing changed", err)
+        self.assertNotIn("writes", db)
+
+    def test_main_add_respects_protected_networks(self):
+        """add refuses a pool overlapping a network the running container protects."""
+        with open(os.path.join(self.dir, "protected"), "w") as f:
+            f.write("172.30.0.0/24\n")
+        db = self.admin_db()
+        code, _, _ = self.run_main(["add", "support", "--cidr", "172.30.0.0/28"], db)
+        self.assertEqual(code, 1)
+        self.assertNotIn("writes", db)
+
+    def test_main_remove(self):
+        """remove refuses a pool a group uses, and deletes an unused one."""
+        db = self.admin_db()
+        code, _, err = self.run_main(["remove", "staff"], db)
+        self.assertEqual(code, 1)
+        self.assertIn("used by group(s) staff", err)
+        self.assertNotIn("writes", db)
+        code, _, _ = self.run_main(["remove", "spare"], db)
+        self.assertEqual(code, 0)
+        self.assertEqual(db["writes"], [("DELETE FROM vpn_pools WHERE name = %s", ("spare",))])
+
+
 if __name__ == "__main__":
     unittest.main()

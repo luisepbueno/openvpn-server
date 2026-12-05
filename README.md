@@ -44,11 +44,11 @@ client traffic ─> tun0 ─> container (client isolation only) ─> Docker host
 |---|---|
 | `docker-compose.yml` | `openvpn`, `freeradius` and `mysql` on a private dual-stack network (172.30.0.0/24, fd00:172:30::/64) |
 | `openvpn/server.conf` | OpenVPN 2.6 server config |
-| `openvpn/scripts/` | Hook scripts (`auth.py`, `connect.py`, `disconnect.py`), `vpnlib.py`, `nft-gen.py`, `radtest.py` |
+| `openvpn/scripts/` | Hook scripts (`auth.py`, `connect.py`, `disconnect.py`), `vpnlib.py`, `nft-gen.py`, `radtest.py`, `vpn-pool.py` (pool admin tool) |
 | `openvpn/tools/` | `init-pki.sh`, `make-profile.sh` |
 | `freeradius/` | `clients.conf`, the `sql` module (users, groups and accounting in MySQL), the `sqlippool` instances and their queries (address assignment), and the slim `default` site |
 | `mysql/init/` | Database schema (including the pool tables), grants and optional sample data, loaded on the bundled database's first start |
-| `host/` | `vpn-routes.sh` and its systemd unit: host routing for the VPN subnets |
+| `host/` | `vpn-routes.sh` and its systemd unit: host routing for the VPN subnets; `vpn-pool.sh`: add, list and remove pools |
 | `tests/e2e.sh` | End-to-end test against a running stack |
 | `data/pki/`, `data/mysql/`, `data/vpn/` | Generated CA, server cert and keys; the bundled database; the pool snapshot `pools.json` that OpenVPN writes at startup (all git-ignored) |
 | `examples/client.sample.conf` | Annotated client config, with each option explained |
@@ -105,7 +105,25 @@ Give `client.ovpn` to users. They connect with their RADIUS username and passwor
 
 ## Managing pools
 
-Pools are rows in MySQL (schema: [mysql/init/02-pools.sql](mysql/init/02-pools.sql)):
+Pools are rows in MySQL. The easiest way to manage them is [host/vpn-pool.sh](host/vpn-pool.sh), run as root on the Docker host:
+
+```sh
+sh host/vpn-pool.sh list                  # all pools, their leases, and which wait for a restart
+sh host/vpn-pool.sh show staff            # one pool in detail, with the groups that use it
+sh host/vpn-pool.sh add                   # asks for every value, shows a summary, then asks to confirm
+sh host/vpn-pool.sh add support --cidr 10.30.0.0/24 --cidr6 2001:db8:30::/64 \
+    --dns "10.30.0.53 2001:db8:30::53" --domain support.example.com --route 192.168.60.0/24
+sh host/vpn-pool.sh remove support        # refused while a group's Framed-Pool still names it
+sh host/vpn-pool.sh --apply add ...       # also restart openvpn and vpn-routes right away
+```
+
+- **Validated before anything is written:** a new pool is checked together with the existing ones by the same code OpenVPN runs at startup (sizes, gateways, overlaps, IPv6 limits, IPv6 resolvers in IPv4-only pools, the Docker network and the RADIUS server). A bad pool is refused with the reason, and the tables stay as they were.
+- **Defaults:** the gateways are the subnet's first address (stored explicitly), split tunnel (`--full-tunnel` for all traffic), no resolvers, no domain, no routes. `--dns` and `--route` can be repeated.
+- **Applying:** after `add` or `remove`, the script asks whether to restart openvpn (which disconnects everyone; clients reconnect on their own) and reinstall the host routes. Answer no to batch several changes, or use `--apply` in scripts. Until then, `list` shows the pool as `new`, `changed` or `removed: restart openvpn`.
+- **Database account:** root with `SQL_ROOT_PASSWORD` from `.env`, or `SQL_ADMIN_USER` / `SQL_ADMIN_PASSWORD` if set (e.g. for an external database). The password is passed to the container through the environment, not the command line. The tool runs as `vpn-pool.py` inside the openvpn container, which must be running.
+- **Afterwards,** route the pool's subnets to the host on the upstream firewall and add its rules there, and point a group at it (`Framed-Pool`, see [Managing users and groups](#managing-users-and-groups-mysql)).
+
+To change an existing pool's subnet, gateway or tunnel mode, use SQL as below. The tables (schema: [mysql/init/02-pools.sql](mysql/init/02-pools.sql)):
 
 | Table | Columns | Meaning |
 |---|---|---|
