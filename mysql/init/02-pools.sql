@@ -1,5 +1,6 @@
--- VPN address pools (run after 01-schema.sql). Also the migration for an
--- existing database: every statement is idempotent, so it can be run again.
+-- VPN address pools (run after 01-schema.sql). Every statement is
+-- idempotent, so it can be run again. Databases created with an older
+-- layout need the scripts in mysql/upgrade/ instead.
 --
 --   docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"' < mysql/init/02-pools.sql
 --
@@ -18,8 +19,6 @@ CREATE TABLE IF NOT EXISTS vpn_pools (
   cidr6            varchar(43)   DEFAULT NULL,       -- IPv6 subnet, /64 to /124; NULL = IPv4-only
   gateway6         varchar(39)   DEFAULT NULL,       -- NULL = cidr6's first address (::1)
   redirect_gateway tinyint(1)    NOT NULL DEFAULT 0, -- 1 = full tunnel, 0 = split tunnel
-  dns              varchar(1024) DEFAULT NULL,       -- resolvers, space-separated; NULL = vpn_settings.dns, '' = none
-  domain           varchar(253)  DEFAULT NULL,       -- DNS domain; NULL = vpn_settings.domain, '' = none
   PRIMARY KEY (name)
 ) ENGINE = INNODB;
 
@@ -35,12 +34,19 @@ CREATE TABLE IF NOT EXISTS vpn_pool_routes (
     ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE = INNODB;
 
--- Defaults for every pool: name 'dns' (resolvers, space-separated) and
--- 'domain'. A pool's own dns / domain column replaces them.
+-- Client settings per pool, one row per setting:
+--   dns     resolvers pushed to the pool's clients, space-separated, IPv4
+--           and/or IPv6 (IPv6 ones only in pools with a cidr6)
+--   domain  the DNS domain (suffix / search domain) pushed to them
+-- No defaults: a pool without a row (or with an empty value) pushes none.
 CREATE TABLE IF NOT EXISTS vpn_settings (
-  name  varchar(32)   NOT NULL,
-  value varchar(1024) NOT NULL DEFAULT '',
-  PRIMARY KEY (name)
+  pool_name varchar(64)   NOT NULL,
+  name      varchar(32)   NOT NULL,
+  value     varchar(1024) NOT NULL DEFAULT '',
+  PRIMARY KEY (pool_name, name),
+  CONSTRAINT vpn_settings_name CHECK (name IN ('dns', 'domain')),
+  CONSTRAINT vpn_settings_pool FOREIGN KEY (pool_name) REFERENCES vpn_pools (name)
+    ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE = INNODB;
 
 -- The addresses FreeRADIUS hands out: one row per address, IPv4 and IPv6.

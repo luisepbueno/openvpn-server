@@ -20,7 +20,7 @@ One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP
 - `freeradius/sqlippool` defines two `rlm_sqlippool` instances (`sqlippool` for IPv4, `sqlippool6` for IPv6) on `vpn_ippool`; their queries are in `freeradius/ippool-queries.conf`. `freeradius/default` replaces the image's default site: `sql` + `pap`, address assignment in post-auth, and `sql` + both ippool instances in accounting.
 - `mysql/init/` is run by the bundled `mysql` service (compose profile `mysql`) on its first start only:
   - `01-schema.sql`: the vendored FreeRADIUS schema;
-  - `02-pools.sql`: `vpn_pools`, `vpn_pool_routes`, `vpn_settings`, `vpn_ippool` and the `vpn_leases` view (idempotent; also the migration for existing databases);
+  - `02-pools.sql`: `vpn_pools`, `vpn_pool_routes`, `vpn_settings` (per pool), `vpn_ippool` and the `vpn_leases` view (idempotent);
   - `02-vpn.sql`: the unique key, trigger and view;
   - `03-grants.sh`: least privilege for FreeRADIUS' user and OpenVPN's user (`SQL_OPENVPN_USER`); safe to re-run;
   - `04-sample-data.sh`: loads the sample pools and users when `SQL_SAMPLE_DATA=true`.
@@ -33,7 +33,7 @@ One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP
 - **Passwords are never stored in `radpostauth`.** The stock post-auth query writes `User-Password` into `pass`, and the `radpostauth_no_password` trigger blanks it. Keep the trigger, including on external databases.
 - **FreeRADIUS' database user is least-privilege:** read access to the user/group tables, write access only to `radacct` and `radpostauth`, and `SELECT, UPDATE` on `vpn_ippool`. OpenVPN's user (`vpn_openvpn`) may only read the pool tables and maintain `vpn_ippool`. Admin changes go through root or a separate admin account.
 - **If SQL is down, logins are rejected** (fail-closed). `pool { start = 0 }` keeps FreeRADIUS starting while the database is unavailable.
-- **Schema changes need a migration.** `mysql/init/` runs only on an empty `data/mysql`, so a schema change must come with SQL for existing databases.
+- **Schema changes need a migration.** `mysql/init/` runs only on an empty `data/mysql`, so a schema change must come with SQL for existing databases, in `mysql/upgrade/<date>-<name>.sql` (listed in the README's "Upgrading the pool tables").
 
 - **The pool tables in MySQL are the single source of truth** for the subnets and gateways. Don't hard-code addresses in `server.conf` or in the scripts. OpenVPN reads them only at startup (`sync-pools`), so pool changes need an openvpn restart, which also re-syncs `vpn_ippool` and frees every lease. Everything else reads the snapshot: the hooks, `tun-up.sh`, `nft-gen.py` and `host/vpn-routes.sh`.
 - **Hooks never talk to MySQL.** Only `entrypoint.sh` does (as root, with the `SQL_*` env). An invalid pool table stops the container (fail-closed); pools are validated in one place, `parse_pools`.
@@ -62,7 +62,7 @@ One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP
 - **Client isolation is absolute, for both families.** Clients never reach each other, neither through tun0 → tun0 nor hairpinned through the upstream network (traffic arriving from outside with a VPN source address, `ip saddr` or `ip6 saddr`). The drop rules must stay before the accept rules in `nft-gen.py`. Don't reintroduce exceptions such as `peers`.
 - **No NAT for VPN traffic.** The upstream firewall must see real client addresses, so don't add masquerading in the container or on the host. Per-group traffic policy belongs upstream.
 - **Split tunnel is the default** (`redirect_gateway` defaults to false). In split-tunnel pools, `build_client_config` adds a host route for every pushed resolver that the client's own pool subnet or another route doesn't already cover. Otherwise DNS would be unreachable or would bypass the VPN.
-- **`vpn_settings` `dns` / `domain` are defaults for every pool;** a pool's own column replaces them (NULL = inherit, `''` = none). Default IPv6 resolvers are dropped for IPv4-only pools. `domain` is validated strictly (`_DOMAIN_RE`) because it ends up inside a pushed option string.
+- **`vpn_settings` is per pool** (`pool_name`, `name`, `value`; names `dns` and `domain`, see `POOL_SETTINGS`). There are no global defaults: a pool without a row pushes none. IPv6 resolvers for an IPv4-only pool are a configuration error. `domain` is validated strictly (`_DOMAIN_RE`) because it ends up inside a pushed option string.
 - **`Framed-Route` / `Framed-IPv6-Route` values never refuse a login.** Bad, default (`0.0.0.0/0`, `::/0`) and pool-overlapping routes (any pool) are skipped with a warning (`vpnlib.client_routes`), and so are IPv6 routes for IPv4-only pools.
 - **The Docker bridge is named `br-vpn` and the container's addresses are fixed (`172.30.0.10`, `fd00:172:30::10`).** `host/vpn-routes.sh` and `freeradius/clients.conf` (clients `openvpn` and `openvpn6`) depend on them.
 

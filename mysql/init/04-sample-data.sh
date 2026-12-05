@@ -7,7 +7,7 @@
 #   contractors  10.20.2.0/24 + 2001:db8:20:2::/64 (outside 10.8/16 on
 #                purpose), with a pool route 192.168.50.0/24
 #   admins       10.8.10.0/24, IPv4-only
-# plus default resolvers and domain (vpn_settings).
+# each with its resolvers and domain (vpn_settings).
 # Groups map to these pools:
 #   staff        -> pool staff,       sample routes
 #   contractors  -> pool contractors, sample routes, 8 h Session-Timeout
@@ -25,14 +25,19 @@ esac
 
 if [ "$LOAD_SAMPLES" = 1 ]; then
     mysql --protocol=socket -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE" <<'SQL'
-INSERT INTO vpn_settings (name, value) VALUES
-  ('dns',    '10.255.255.53 2001:db8:ffff::53'),
-  ('domain', 'corp.example.com');
-
 INSERT INTO vpn_pools (name, cidr, gateway, cidr6, gateway6) VALUES
   ('staff',       '10.8.1.0/24',  '10.8.1.1',  '2001:db8:8:1::/64',  '2001:db8:8:1::1'),
   ('contractors', '10.20.2.0/24', '10.20.2.1', '2001:db8:20:2::/64', '2001:db8:20:2::1'),
   ('admins',      '10.8.10.0/24', '10.8.10.1', NULL,                 NULL);
+
+-- Resolvers and domain per pool (admins is IPv4-only: no IPv6 resolver).
+INSERT INTO vpn_settings (pool_name, name, value) VALUES
+  ('staff',       'dns',    '10.255.255.53 2001:db8:ffff::53'),
+  ('staff',       'domain', 'corp.example.com'),
+  ('contractors', 'dns',    '10.255.255.53 2001:db8:ffff::53'),
+  ('contractors', 'domain', 'corp.example.com'),
+  ('admins',      'dns',    '10.255.255.53'),
+  ('admins',      'domain', 'corp.example.com');
 
 INSERT INTO vpn_pool_routes (pool_name, prefix) VALUES
   ('contractors', '192.168.50.0/24');

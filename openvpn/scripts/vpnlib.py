@@ -146,8 +146,7 @@ def parse_pools(raw):
     """Validate raw pool definitions; return the parsed configuration.
 
     raw is what pools_from_rows() builds from the MySQL pool tables:
-        {"dns": [...], "domain": str | None,
-         "pools": {name: {"cidr", "gateway", "cidr6", "gateway6",
+        {"pools": {name: {"cidr", "gateway", "cidr6", "gateway6",
                           "redirect_gateway", "push_routes", "dns", "domain"}}}
     Every key except "cidr" is optional.
 
@@ -172,10 +171,8 @@ def parse_pools(raw):
       - push_routes / dns entries parse as networks / addresses; IPv6 ones
         are only allowed in pools that have a cidr6
       - domain is a valid DNS name
-      - the top-level "dns" and "domain" are the defaults for every pool; a
-        pool's own "dns" / "domain" key replaces them (an empty list or null
-        means none). Top-level IPv6 resolvers are left out for IPv4-only
-        pools, which could not reach them.
+      - every pool has its own "dns" and "domain"; there are no defaults
+        (a missing key, an empty list or null means none)
 
     Traffic policy is enforced by the upstream firewall (OPNsense), which sees
     the clients' real addresses because VPN traffic is routed, not NATed.
@@ -192,10 +189,6 @@ def parse_pools(raw):
     """
     if not isinstance(raw, dict):
         raise ConfigError("pool definitions must be an object")
-
-    # Resolvers and search domain pushed to every pool that doesn't set its own.
-    default_dns, default_dns6 = _parse_dns(raw.get("dns", []), "dns")
-    default_domain = _parse_domain(raw.get("domain"), "domain")
 
     pools = {}
     for name, p in (raw.get("pools") or {}).items():
@@ -246,15 +239,10 @@ def parse_pools(raw):
                 (routes if r.version == 4 else routes6).append(r)
         except ValueError as e:
             raise ConfigError(f"pool {name}: {e}")
-        if "dns" in p:
-            dns, dns6 = _parse_dns(p["dns"] or [], f"pool {name}")
-        else:
-            # Inherited resolvers: IPv6 ones only if the pool has IPv6.
-            dns, dns6 = list(default_dns), list(default_dns6) if net6 else []
+        dns, dns6 = _parse_dns(p.get("dns") or [], f"pool {name}")
         if (routes6 or dns6) and net6 is None:
             raise ConfigError(f"pool {name}: IPv6 routes or DNS servers need a cidr6")
-        domain = (_parse_domain(p["domain"], f"pool {name}") if "domain" in p
-                  else default_domain)
+        domain = _parse_domain(p.get("domain"), f"pool {name}")
 
         pools[name] = {
             "network": net,
@@ -852,38 +840,41 @@ def accounting(settings, status, username, session_id, framed_ip=None,
 #      session survives an OpenVPN restart.
 # pymysql is imported lazily, like pyrad, so the tests run without it.
 # --------------------------------------------------------------------------
+# The setting names a pool may have in vpn_settings.
+POOL_SETTINGS = ("dns", "domain")
+
+
 def pools_from_rows(setting_rows, pool_rows, route_rows):
     """Build the raw pool definitions (parse_pools' input) from table rows.
 
-    setting_rows  (name, value) from vpn_settings: "dns" (space-separated
-                  resolvers) and "domain", the defaults for every pool
+    setting_rows  (pool_name, name, value) from vpn_settings, per pool:
+                  "dns" (space-separated resolvers, IPv4 or IPv6) and
+                  "domain" (the DNS domain)
     pool_rows     dicts from vpn_pools, in the order to use
     route_rows    (pool_name, prefix) from vpn_pool_routes
-    NULL dns / domain columns inherit the defaults; an empty string means
-    none. Raises ConfigError for unknown settings, so a typo isn't ignored.
+    There are no defaults: a pool without a "dns" or "domain" row (or with
+    an empty value) pushes none. Raises ConfigError for an unknown setting
+    name, so a typo isn't silently ignored.
     """
     raw = {"pools": {}}
-    for name, value in setting_rows:
-        if name == "dns":
-            raw["dns"] = (value or "").split()
-        elif name == "domain":
-            raw["domain"] = value or None
-        else:
-            raise ConfigError(f"vpn_settings: unknown setting {name!r} (known: dns, domain)")
     for row in pool_rows:
-        p = {"cidr": row["cidr"], "push_routes": []}
+        p = {"cidr": row["cidr"], "push_routes": [], "dns": [], "domain": None}
         for key in ("gateway", "cidr6", "gateway6"):
             if row.get(key):
                 p[key] = row[key]
         if row.get("redirect_gateway"):
             p["redirect_gateway"] = True
-        if row.get("dns") is not None:
-            p["dns"] = row["dns"].split()
-        if row.get("domain") is not None:
-            p["domain"] = row["domain"] or None
         raw["pools"][row["name"]] = p
+    # The foreign keys guarantee every pool_name exists.
+    for pool_name, name, value in setting_rows:
+        if name == "dns":
+            raw["pools"][pool_name]["dns"] = (value or "").split()
+        elif name == "domain":
+            raw["pools"][pool_name]["domain"] = value or None
+        else:
+            raise ConfigError(f"vpn_settings: pool {pool_name}: unknown setting {name!r} "
+                              f"(known: {', '.join(POOL_SETTINGS)})")
     for pool_name, prefix in route_rows:
-        # The foreign key guarantees the pool exists.
         raw["pools"][pool_name]["push_routes"].append(prefix)
     return raw
 
@@ -1026,9 +1017,9 @@ def sync_pools(conn, path=None):
     written) if the pool tables are invalid.
     """
     with conn.cursor() as cur:
-        cur.execute("SELECT name, value FROM vpn_settings ORDER BY name")
+        cur.execute("SELECT pool_name, name, value FROM vpn_settings ORDER BY pool_name, name")
         setting_rows = cur.fetchall()
-        cur.execute("SELECT name, cidr, gateway, cidr6, gateway6, redirect_gateway, dns, domain "
+        cur.execute("SELECT name, cidr, gateway, cidr6, gateway6, redirect_gateway "
                     "FROM vpn_pools ORDER BY name")
         cols = [d[0] for d in cur.description]
         pool_rows = [dict(zip(cols, r)) for r in cur.fetchall()]

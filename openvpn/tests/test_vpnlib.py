@@ -164,33 +164,23 @@ class TestConfig(Base):
         self.bad(tiny_x={"dns": ["2606:4700:4700::1111"]})        # IPv6 DNS, IPv4-only pool
         self.bad(tiny_x={"push_routes": ["2001:db8:50::/48"]})    # IPv6 route, IPv4-only pool
 
-    def test_default_dns_and_domain(self):
-        """Top-level dns/domain apply to pools without their own; pool keys replace them."""
+    def test_dns_and_domain_per_pool(self):
+        """Each pool has its own resolvers and domain; a pool without them gets none."""
         cfg = json.loads(json.dumps(BASE))
-        cfg["dns"] = ["10.0.0.53", "2001:db8:53::53"]
-        cfg["domain"] = "Corp.Example.com"
-        cfg["pools"]["other"] = {"cidr": "10.8.3.0/24", "cidr6": "2001:db8:8:3::/64",
-                                 "dns": [], "domain": None}
-        pools = vpnlib.load_pools(write_cfg(self.dir, cfg))["pools"]
-        # tiny inherits, but only the IPv4 resolver (it has no IPv6).
-        self.assertEqual((pools["tiny"]["dns"], pools["tiny"]["dns6"]), (["10.0.0.53"], []))
+        cfg["pools"]["tiny"]["domain"] = "Corp.Example.com"
+        pools = vpnlib.parse_pools(cfg)["pools"]
         self.assertEqual(pools["tiny"]["domain"], "corp.example.com")
-        # staff keeps its own resolvers but inherits the domain.
+        self.assertEqual((pools["tiny"]["dns"], pools["tiny"]["dns6"]), ([], []))
+        self.assertIsNone(pools["staff"]["domain"])
         self.assertEqual(pools["staff"]["dns"], ["1.1.1.1"])
-        self.assertEqual(pools["staff"]["domain"], "corp.example.com")
-        # other explicitly has none.
-        self.assertEqual((pools["other"]["dns"], pools["other"]["dns6"], pools["other"]["domain"]),
-                         ([], [], None))
 
     def test_dns_and_domain_validation(self):
-        """Bad resolvers and domains are rejected, at the top level and per pool."""
+        """Bad resolvers and domains are rejected."""
         for key, value in (("dns", ["not-an-ip"]), ("dns", "10.0.0.53"), ("domain", "bad domain"),
-                           ("domain", "-x.example"), ("domain", 'x"; push "route'), ("domain", 7)):
-            cfg = json.loads(json.dumps(BASE))
-            cfg[key] = value
-            with self.subTest(top=key, value=value), self.assertRaises(vpnlib.ConfigError):
-                vpnlib.load_pools(write_cfg(self.dir, cfg))
-        self.bad(tiny_x={"domain": "a..b"})
+                           ("domain", "-x.example"), ("domain", 'x"; push "route'), ("domain", 7),
+                           ("domain", "a..b")):
+            with self.subTest(key=key, value=value):
+                self.bad(tiny_x={key: value})
 
     def test_resolve_pool(self):
         """A known Framed-Pool is used; anything else is None (refuse)."""
@@ -285,10 +275,10 @@ class FakeCursor:
     def execute(self, sql, args=None):
         """Answer the handful of statements sync_pools() sends."""
         self.db["log"].append(sql)
-        if sql.startswith("SELECT name, value FROM vpn_settings"):
+        if sql.startswith("SELECT pool_name, name, value FROM vpn_settings"):
             self.result = list(self.db["settings"])
         elif sql.startswith("SELECT name, cidr"):
-            cols = ["name", "cidr", "gateway", "cidr6", "gateway6", "redirect_gateway", "dns", "domain"]
+            cols = ["name", "cidr", "gateway", "cidr6", "gateway6", "redirect_gateway"]
             self.description = [(c,) for c in cols]
             self.result = [tuple(p.get(c) for c in cols) for p in self.db["pools"]]
         elif sql.startswith("SELECT pool_name, prefix"):
@@ -343,19 +333,22 @@ class TestSync(Base):
 
     POOL_ROWS = [
         {"name": "admins", "cidr": "10.8.10.0/29", "gateway": "10.8.10.1", "cidr6": None, "gateway6": None,
-         "redirect_gateway": 0, "dns": None, "domain": None},
+         "redirect_gateway": 0},
         {"name": "staff", "cidr": "10.8.1.0/28", "gateway": "10.8.1.1", "cidr6": "2001:db8:8:1::/64",
-         "gateway6": None, "redirect_gateway": 1, "dns": "1.1.1.1 2606:4700:4700::1111", "domain": ""},
+         "gateway6": None, "redirect_gateway": 1},
     ]
 
     def test_pools_from_rows(self):
-        """NULL columns inherit the defaults, '' means none; routes are attached to their pool."""
-        raw = vpnlib.pools_from_rows([("dns", "10.0.0.53 2001:db8::53"), ("domain", "corp.example.com")],
-                                     self.POOL_ROWS, [("staff", "192.168.50.0/24"), ("staff", "2001:db8:50::/48")])
+        """Settings belong to their pool, with no defaults; routes are attached to their pool."""
+        settings = [("admins", "dns", "10.0.0.53"), ("admins", "domain", "Corp.Example.com"),
+                    ("staff", "dns", "1.1.1.1 2606:4700:4700::1111")]
+        raw = vpnlib.pools_from_rows(settings, self.POOL_ROWS,
+                                     [("staff", "192.168.50.0/24"), ("staff", "2001:db8:50::/48")])
         cfg = vpnlib.parse_pools(raw)
         admins, staff = cfg["pools"]["admins"], cfg["pools"]["staff"]
         self.assertEqual(list(cfg["pools"]), ["admins", "staff"])   # table order
         self.assertEqual((admins["dns"], admins["dns6"], admins["domain"]), (["10.0.0.53"], [], "corp.example.com"))
+        # staff has no domain row: none, not admins' domain.
         self.assertEqual((staff["dns"], staff["dns6"], staff["domain"]), (["1.1.1.1"], ["2606:4700:4700::1111"], None))
         self.assertTrue(staff["redirect_gateway"])
         self.assertFalse(admins["redirect_gateway"])
@@ -363,7 +356,20 @@ class TestSync(Base):
         self.assertEqual([str(r) for r in staff["push_routes"] + staff["push_routes6"]],
                          ["192.168.50.0/24", "2001:db8:50::/48"])
         with self.assertRaises(vpnlib.ConfigError):
-            vpnlib.pools_from_rows([("dnss", "1.1.1.1")], self.POOL_ROWS, [])
+            vpnlib.pools_from_rows([("staff", "dnss", "1.1.1.1")], self.POOL_ROWS, [])
+
+    def test_pool_without_settings_pushes_none(self):
+        """No rows (or empty values) in vpn_settings: no resolvers and no domain."""
+        cfg = vpnlib.parse_pools(vpnlib.pools_from_rows([("staff", "dns", ""), ("staff", "domain", "")],
+                                                        self.POOL_ROWS, []))
+        for p in cfg["pools"].values():
+            self.assertEqual((p["dns"], p["dns6"], p["domain"]), ([], [], None))
+
+    def test_ipv6_resolver_needs_ipv6_pool(self):
+        """An IPv6 resolver for an IPv4-only pool is a configuration error, not silently dropped."""
+        with self.assertRaises(vpnlib.ConfigError):
+            vpnlib.parse_pools(vpnlib.pools_from_rows([("admins", "dns", "10.0.0.53 2001:db8::53")],
+                                                      self.POOL_ROWS, []))
 
     def test_ipv6_addresses(self):
         """Random, unique, inside the prefix; never the anycast address, gateway6 or a taken one."""
@@ -409,7 +415,7 @@ class TestSync(Base):
 
     def test_sync_pools(self):
         """Reads the tables, writes a loadable snapshot, fills vpn_ippool, frees every lease."""
-        db = {"settings": [("dns", "10.0.0.53")], "pools": self.POOL_ROWS,
+        db = {"settings": [("admins", "dns", "10.0.0.53")], "pools": self.POOL_ROWS,
               "routes": [("admins", "192.168.50.0/24")], "ippool": [(1, "old", 4, "10.99.0.2")]}
         conn = FakeConn(db)
         path = os.path.join(self.dir, "snap", "pools.json")
@@ -583,7 +589,7 @@ class TestClientConfig(Base):
     def test_split_tunnel_routes_resolvers_and_pushes_domain(self):
         """Split tunnel: resolvers not otherwise routed get host routes; DOMAIN is pushed."""
         cfg = json.loads(json.dumps(BASE))
-        cfg["domain"] = "corp.example.com"
+        cfg["pools"]["tiny"]["domain"] = "corp.example.com"
         cfg["pools"]["tiny"]["dns"] = ["10.0.0.53", "192.168.50.53", "10.20.2.2"]
         cfg = vpnlib.load_pools(write_cfg(self.dir, cfg))
         lines = vpnlib.build_client_config(cfg, "tiny", "10.20.2.1", {})

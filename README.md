@@ -29,7 +29,7 @@ client traffic ─> tun0 ─> container (client isolation only) ─> Docker host
 - **IPv6 is optional, per pool.** A pool with `cidr6` hands out an IPv6 address as well. That address is independent of the IPv4 one: a random interface ID, so it can't be guessed from the IPv4 address. Pools without `cidr6` are IPv4-only.
 - **Split tunnel by default.** Clients send only the VPN subnet and their routes through the tunnel. Everything else uses their own internet connection. A pool can opt into full tunnel with `redirect_gateway`.
 - **Routes come from two places:** the pool's `push_routes` and the user's RADIUS `Framed-Route` / `Framed-IPv6-Route` attributes. They're merged without duplicates.
-- **Every client receives the resolvers and the domain name** set in `vpn_settings`. A pool can override them.
+- **Every client receives its pool's resolvers and domain name** (table `vpn_settings`, per pool).
 - **The upstream firewall makes the policy decisions.** Traffic isn't NATed, so it sees each client's real address (`10.8.1.x` / `2001:db8:8:1::/64` = staff, `10.20.2.x` / `2001:db8:20:2::/64` = contractors, …) and can filter per group or per user.
 - **The container enforces only what the upstream firewall can't:**
   - **Client isolation:** VPN clients never reach each other, neither directly nor hairpinned back through the upstream network.
@@ -113,9 +113,8 @@ Pools are rows in MySQL (schema: [mysql/init/02-pools.sql](mysql/init/02-pools.s
 | | `cidr`, `gateway` | the IPv4 subnet (/16 to /30) and the gateway, a host address in it; pools must not overlap |
 | | `cidr6`, `gateway6` | optional IPv6 subnet (/64 to /124, OpenVPN's limits) and gateway (NULL = the prefix's `::1`) |
 | | `redirect_gateway` | 0 = split tunnel (default), 1 = all traffic through the VPN |
-| | `dns`, `domain` | resolvers (space-separated, IPv4 or IPv6) and DNS domain; NULL = the defaults in `vpn_settings`, `''` = none |
 | `vpn_pool_routes` | `pool_name`, `prefix` | routes for everyone in the pool, IPv4 or IPv6 (RADIUS can add more per group) |
-| `vpn_settings` | `name`, `value` | the defaults for every pool: `dns` and `domain` |
+| `vpn_settings` | `pool_name`, `name`, `value` | the pool's client settings, one row each: `dns` (resolvers, space-separated, IPv4 or IPv6) and `domain` (DNS domain). No row = none; there are no defaults |
 | `vpn_ippool` | | the addresses FreeRADIUS hands out; maintained by OpenVPN, don't edit |
 
 ```sql
@@ -123,10 +122,14 @@ Pools are rows in MySQL (schema: [mysql/init/02-pools.sql](mysql/init/02-pools.s
 INSERT INTO vpn_pools (name, cidr, gateway, cidr6, gateway6) VALUES
   ('support', '10.30.0.0/24', '10.30.0.1', '2001:db8:30::/64', '2001:db8:30::1');
 INSERT INTO vpn_pool_routes (pool_name, prefix) VALUES ('support', '192.168.60.0/24');
-UPDATE vpn_pools SET redirect_gateway = 1, dns = '10.30.0.53', domain = 'support.example.com' WHERE name = 'support';
+INSERT INTO vpn_settings (pool_name, name, value) VALUES
+  ('support', 'dns',    '10.30.0.53 2001:db8:30::53'),
+  ('support', 'domain', 'support.example.com');
+UPDATE vpn_pools SET redirect_gateway = 1 WHERE name = 'support';
 
--- Default resolvers and domain
-REPLACE INTO vpn_settings (name, value) VALUES ('dns', '10.255.255.53 2001:db8:ffff::53'), ('domain', 'corp.example.com');
+-- Change a pool's resolvers, or remove its domain
+REPLACE INTO vpn_settings (pool_name, name, value) VALUES ('staff', 'dns', '10.255.255.53');
+DELETE FROM vpn_settings WHERE pool_name = 'staff' AND name = 'domain';
 
 -- Who has which address right now
 SELECT * FROM vpn_leases;
@@ -150,7 +153,7 @@ Tunnel mode, resolvers and domain:
 - **Full tunnel (`redirect_gateway = 1`):** the server pushes `redirect-gateway def1 ipv6 bypass-dhcp`, and all traffic goes through the VPN. Internet access then needs outbound NAT for the pool on the upstream firewall.
 - **How resolvers and the domain are sent:** as `dhcp-option DNS` / `DNS6` / `DOMAIN`. The domain is the client's DNS suffix: short names like `intranet` resolve as `intranet.corp.example.com`.
 - **Which clients apply them:** Windows, macOS, iOS and Android clients apply them automatically. Linux clients need a helper script (see [examples/client.sample.conf](examples/client.sample.conf)).
-- **IPv6 resolvers** are pushed only to clients with an IPv6 address. Default IPv6 resolvers are left out for IPv4-only pools.
+- **IPv6 resolvers** are only allowed for pools with `cidr6`, and pushed only to clients that got an IPv6 address.
 - **`vpnlib.py check`** shows every pool's subnets, gateways, tunnel mode, resolvers and domain, as loaded at the last start.
 
 How the per-pool gateways work:
@@ -242,7 +245,7 @@ A new pool needs a row in `vpn_pools` and an OpenVPN restart first (see [Managin
     - [02-vpn.sql](mysql/init/02-vpn.sql): the one-group-per-user key, the `vpn_users` view, and a trigger that keeps passwords out of the `radpostauth` login log;
     - [03-grants.sh](mysql/init/03-grants.sh): grants that limit FreeRADIUS' database user to reading users and groups, writing accounting and leasing addresses, and create OpenVPN's account (`SQL_OPENVPN_USER`), which may only read the pool tables and maintain `vpn_ippool`;
     - the sample pools and users, if `SQL_SAMPLE_DATA=true`.
-  - These scripts never run again. Later schema changes must be applied by hand (see [Upgrading](#upgrading-from-poolsjson)).
+  - These scripts never run again. Later schema changes must be applied by hand (see [Upgrading the pool tables](#upgrading-the-pool-tables)).
 - **External MySQL / MariaDB:**
   1. Comment out `COMPOSE_PROFILES` and set `SQL_HOST`, `SQL_PORT`, `SQL_DATABASE`, `SQL_USER`, `SQL_PASSWORD` and `SQL_OPENVPN_PASSWORD` in `.env`.
   2. On the server, create the database and both users, load `01-schema.sql`, `02-pools.sql` and `02-vpn.sql`, and grant what [03-grants.sh](mysql/init/03-grants.sh) grants:
@@ -268,7 +271,18 @@ Older versions read the pools from `openvpn/pools.json`. To move an existing ins
    docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"' < mysql/init/02-pools.sql
    docker compose exec -T mysql sh < mysql/init/03-grants.sh
    ```
-3. Insert your pools, routes, `dns` and `domain` into `vpn_pools`, `vpn_pool_routes` and `vpn_settings` (see [Managing pools](#managing-pools)). There is no `default_pool` any more: users without a valid pool are refused.
+3. Insert your pools, routes, and each pool's `dns` and `domain` into `vpn_pools`, `vpn_pool_routes` and `vpn_settings` (see [Managing pools](#managing-pools)). There is no `default_pool` any more: users without a valid pool are refused. Top-level `dns` / `domain` defaults no longer exist either: give every pool its own rows.
+
+### Upgrading the pool tables
+
+Schema changes to an existing database come as scripts in [mysql/upgrade/](mysql/upgrade/), named by date. Run the ones newer than your installation, in order, as root, then restart openvpn:
+
+```sh
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"' < mysql/upgrade/2026-12-05-settings-per-pool.sql
+docker compose restart openvpn
+```
+
+- `2026-12-05-settings-per-pool.sql`: moves resolvers and domain into `vpn_settings`, per pool. Each pool keeps exactly what it pushed before: the old defaults are copied into every pool that used them.
 4. `docker compose up -d --build`, then `systemctl restart vpn-routes`.
 
 ## Operations

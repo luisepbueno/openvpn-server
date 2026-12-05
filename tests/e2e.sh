@@ -137,11 +137,12 @@ leased() {
 # lease_count <user>: live leases of <user> in vpn_ippool.
 lease_count() { sql_root "SELECT COUNT(*) FROM vpn_leases WHERE username = '$1'"; }
 no_db_lease() { [ "$(lease_count "$1")" = 0 ]; }
-# setting <name> [4|6]: a vpn_settings value, or its first IPv4 / IPv6 entry.
+# setting <pool> <name> [4|6]: a pool's vpn_settings value, or its first
+# IPv4 / IPv6 entry.
 setting() {
-    v=$(sql_root "SELECT value FROM vpn_settings WHERE name = '$1'")
-    if [ $# -lt 2 ]; then echo "$v"; return; fi
-    echo "$v" | tr ' ' '\n' | if [ "$2" = 6 ]; then grep ':'; else grep -v ':'; fi | head -n 1
+    v=$(sql_root "SELECT value FROM vpn_settings WHERE pool_name = '$1' AND name = '$2'")
+    if [ $# -lt 3 ]; then echo "$v"; return; fi
+    echo "$v" | tr ' ' '\n' | if [ "$3" = 6 ]; then grep ':'; else grep -v ':'; fi | head -n 1
 }
 # snapshot_complete: data/vpn/pools.json has as many pools as vpn_pools.
 snapshot_complete() {
@@ -235,8 +236,9 @@ check "bob's IPv4 and IPv6 are leased to him" sh -c "[ \"\$1\" = 2 ]" _ "$(lease
 check "carol (IPv4-only pool) holds one lease" sh -c "[ \"\$1\" = 1 ]" _ "$(lease_count carol)"
 check "dave (no group) holds no lease"        no_db_lease dave
 
-echo "== split tunnel, resolvers and domain (vpn_settings dns/domain)"
-DNS4=$(setting dns 4); DNS6=$(setting dns 6); DOMAIN=$(setting domain)
+echo "== split tunnel, resolvers and domain (vpn_settings, per pool)"
+DNS4=$(setting staff dns 4); DNS6=$(setting staff dns 6); DOMAIN=$(setting staff domain)
+C_DNS4=$(setting admins dns 4)
 for u in alice bob carol; do
     check "$u: split tunnel (no redirect-gateway pushed)"  not sh -c "docker logs $PREFIX-$u 2>&1 | grep -q redirect-gateway"
 done
@@ -244,8 +246,7 @@ check "alice: internet still via her own default route"   not sh -c "docker exec
 check "alice: pushed resolver $DNS4 and domain $DOMAIN"    sh -c "docker logs $PREFIX-alice 2>&1 | grep 'PUSH_REPLY' | grep 'dhcp-option DNS $DNS4' | grep -q 'dhcp-option DOMAIN $DOMAIN'"
 check "alice: resolver $DNS4 routed into the tunnel"       sh -c "docker exec $PREFIX-alice ip route get $DNS4 | grep -q 'dev tun0'"
 check "alice: IPv6 resolver $DNS6 pushed and routed"       sh -c "docker logs $PREFIX-alice 2>&1 | grep -q 'dhcp-option DNS6 $DNS6' && docker exec $PREFIX-alice ip -6 route get $DNS6 | grep -q 'dev tun0'"
-check "carol (IPv4-only pool): resolver $DNS4 but no IPv6 resolver" sh -c "docker logs $PREFIX-carol 2>&1 | grep 'PUSH_REPLY' | grep 'dhcp-option DNS $DNS4' | grep -vq 'DNS6'"
-
+check "carol (IPv4-only pool): her pool's resolver $C_DNS4, no IPv6 resolver" sh -c "docker logs $PREFIX-carol 2>&1 | grep 'PUSH_REPLY' | grep 'dhcp-option DNS $C_DNS4' | grep -vq 'DNS6'"
 echo "== client isolation"
 A=$(vpn_ip alice); B=$(vpn_ip bob); C=$(vpn_ip carol)
 check "alice -> her gateway $STAFF_GW"        ping_from alice "$STAFF_GW"
