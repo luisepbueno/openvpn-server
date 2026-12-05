@@ -14,6 +14,9 @@ Output:
     argv[1] gets ifconfig-push and push lines (see vpnlib.build_client_config).
     exit 0 = let the client in, anything else = refuse it.
 
+Everything here is local and fast; the only RADIUS traffic (accounting)
+goes out from a background process, so this hook needs no deferral.
+
 Because server.conf has no ifconfig-pool, this script is the only source of
 client addresses: refusing here guarantees that users without a valid pool
 or address never get on the network.
@@ -34,15 +37,19 @@ def free_radius_leases(username, session_id, port_id, peer, ip=None, ip6=None):
     """Send an Accounting-Stop so FreeRADIUS frees the session's addresses now.
 
     Used when the client is refused after FreeRADIUS assigned addresses;
-    otherwise they would stay leased until the lease expires. Failures are
+    otherwise they would stay leased until the lease expires. Sent from a
+    background process, so OpenVPN does not wait for RADIUS. Failures are
     only logged: the lease then expires on its own.
     """
-    try:
-        vpnlib.accounting(vpnlib.load_settings(), "Stop", username, session_id,
-                          framed_ip=ip, framed_ip6=ip6, calling_station=peer,
-                          nas_port_id=port_id, stats={"bytes_received": 0, "bytes_sent": 0, "duration": 0})
-    except Exception as e:
-        vpnlib.log(NAME, f"Accounting-Stop (free addresses) failed for {username!r}: {e!r}")
+    def send():
+        """Send the Stop; log a failure."""
+        try:
+            vpnlib.accounting(vpnlib.load_settings(), "Stop", username, session_id,
+                              framed_ip=ip, framed_ip6=ip6, calling_station=peer,
+                              nas_port_id=port_id, stats={"bytes_received": 0, "bytes_sent": 0, "duration": 0})
+        except Exception as e:
+            vpnlib.log(NAME, f"Accounting-Stop (free addresses) failed for {username!r}: {e!r}")
+    vpnlib.in_background(NAME, send)
 
 
 def main():
@@ -56,7 +63,8 @@ def main():
       4. register the session locally (refused if an address is in use)
       5. write the client's config to argv[1]: addresses, pool routes plus
          RADIUS Framed-Route / Framed-IPv6-Route values, DNS, session timeout
-      6. send Accounting-Start (failures are logged, never fatal)
+      6. send Accounting-Start from a background process (failures are
+         logged, never fatal)
     Refusals after step 2 also send an Accounting-Stop, which frees the
     addresses in vpn_ippool at once.
     """
@@ -132,12 +140,17 @@ def main():
     vpnlib.log(NAME, f"{username!r} from {peer} -> pool {pool}, ip {ip}"
                      + (f", ipv6 {ip6}" if ip6 else "") + f", session {session_id}")
 
-    try:
-        vpnlib.accounting(vpnlib.load_settings(), "Start", username, session_id,
-                          framed_ip=ip, framed_ip6=ip6, calling_station=peer, class_hex=meta["class"],
-                          nas_port_id=port_id)
-    except Exception as e:  # accounting must never block a login
-        vpnlib.log(NAME, f"Accounting-Start failed for {username!r}: {e!r}")
+    def start():
+        """Send Accounting-Start; a failure is only logged (never blocks a login)."""
+        try:
+            vpnlib.accounting(vpnlib.load_settings(), "Start", username, session_id,
+                              framed_ip=ip, framed_ip6=ip6, calling_station=peer, class_hex=meta["class"],
+                              nas_port_id=port_id)
+        except Exception as e:
+            vpnlib.log(NAME, f"Accounting-Start failed for {username!r}: {e!r}")
+    # In the background: OpenVPN would otherwise wait for RADIUS, with every
+    # tunnel stalled (see auth.py).
+    vpnlib.in_background(NAME, start)
     return 0
 
 

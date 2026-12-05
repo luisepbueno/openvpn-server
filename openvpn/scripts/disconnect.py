@@ -33,7 +33,7 @@ def main():
          IPv6 address is stored in the same entry)
       2. log the session statistics
       3. send Accounting-Stop with the session id and Class saved at connect
-         time (failures are logged, never fatal)
+         time, from a background process (failures are logged, never fatal)
     """
     env = os.environ
     # OpenVPN sets ifconfig_pool_remote_ip for any client that has a VPN
@@ -60,16 +60,21 @@ def main():
     vpnlib.log(NAME, f"{username!r} released {ip}"
                      + (f" and {lease['ipv6']}" if lease.get("ipv6") else "") + f" (pool {lease.get('pool')}), "
                      f"rx={stats['bytes_received']} tx={stats['bytes_sent']} t={stats['duration']}s")
-    try:
-        peer = env.get("trusted_ip") or env.get("trusted_ip6")
-        # Use the username and session id stored in the lease so Stop matches
-        # the Start that connect.py sent.
-        vpnlib.accounting(vpnlib.load_settings(), "Stop", lease["username"], lease["session_id"],
-                          framed_ip=ip, framed_ip6=lease.get("ipv6"), calling_station=peer,
-                          class_hex=lease.get("class", []), stats=stats,
-                          nas_port_id=lease.get("port_id") or vpnlib.port_id(env, "trusted"))
-    except Exception as e:
-        vpnlib.log(NAME, f"Accounting-Stop failed for {username!r}: {e!r}")
+    peer = env.get("trusted_ip") or env.get("trusted_ip6")
+    port_id = lease.get("port_id") or vpnlib.port_id(env, "trusted")
+
+    def stop():
+        """Send Accounting-Stop; a failure is only logged."""
+        try:
+            # The username and session id stored in the lease, so Stop
+            # matches the Start that connect.py sent.
+            vpnlib.accounting(vpnlib.load_settings(), "Stop", lease["username"], lease["session_id"],
+                              framed_ip=ip, framed_ip6=lease.get("ipv6"), calling_station=peer,
+                              class_hex=lease.get("class", []), stats=stats, nas_port_id=port_id)
+        except Exception as e:
+            vpnlib.log(NAME, f"Accounting-Stop failed for {username!r}: {e!r}")
+    # In the background, so OpenVPN does not wait for RADIUS (see auth.py).
+    vpnlib.in_background(NAME, stop)
     return 0
 
 

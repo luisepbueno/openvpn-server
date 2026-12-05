@@ -9,7 +9,7 @@ One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP
 ## Code map
 
 - `openvpn/scripts/vpnlib.py` holds all the shared logic: reading the pool tables from MySQL and filling `vpn_ippool` (`sync_pools`, through `pymysql`), validating pools (`parse_pools`) and loading the snapshot (`load_pools`), checking the addresses FreeRADIUS assigned (`assigned_addresses`), the local session registry, the hand-off from auth to connect, and the RADIUS calls through `pyrad`. It also has a CLI (`sync-pools`, `check`, `server-args`, `tun-addrs`, `write-settings`, `leases`) that `entrypoint.sh` and `tun-up.sh` use.
-- `openvpn/scripts/auth.py`, `connect.py` and `disconnect.py` are the OpenVPN hooks. Keep them thin and put the logic in `vpnlib.py`.
+- `openvpn/scripts/auth.py`, `connect.py` and `disconnect.py` are the OpenVPN hooks. Keep them thin and put the logic in `vpnlib.py`. Their RADIUS traffic runs in background processes (deferred auth, see the invariants).
 - `openvpn/scripts/nft-gen.py` builds the nftables ruleset (client isolation and the deny list, no NAT).
 - `host/vpn-routes.sh` and `host/vpn-routes.service` set up the host-side routing: one return route per pool via the container on bridge `br-vpn`, optional policy routes to `UPLINK_GATEWAY` / `UPLINK_GATEWAY6`, and IPv6 forwarding. It reads the pools from the snapshot `data/vpn/pools.json`.
 - `host/vpn-pool.sh` is the host wrapper for `openvpn/scripts/vpn-pool.py` (`list`, `show`, `add` interactive or with flags, `remove`). It passes the admin DB account from `.env` (`SQL_ADMIN_*`, else root) to `docker compose exec` through the environment, and with `--apply` (or a yes at its prompt) restarts openvpn and vpn-routes. `vpn-pool.py` validates a new pool with `parse_pools` over all pools plus `check_protected` against `/run/openvpn/protected`, before writing. These two `host/` scripts are the only code that runs on the host.
@@ -58,6 +58,11 @@ One OpenVPN 2.6 server running in Docker, with a single instance on a single UDP
 - **The auth → connect hand-off is keyed by the client's real `ip_port`.** `auth.py` sees `untrusted_*` and `connect.py` sees `trusted_*`.
 - **The hooks run as `nobody` and don't inherit the container env.** They read settings from `/run/openvpn/settings.json`, never from env vars.
 - **Accounting failures must never block a login or logout.** Log them and carry on.
+- **Hooks never make OpenVPN wait for RADIUS.** OpenVPN is single-threaded; a blocking hook stalls every tunnel.
+  - `auth.py` defers: it validates the input, runs `decide()` through `vpnlib.in_background` and exits 2. The worker writes the hand-off (`save_session`) *before* the decision (`write_control`), and writes `0` on any failure. Credentials are read before deferring, because OpenVPN deletes the via-file when the script exits.
+  - Accounting in `connect.py` and `disconnect.py` (Start, Stop, the refusal Stop) goes through `vpnlib.in_background`. `connect.py` itself does only local work, so it isn't deferred.
+  - `in_background` double-forks; the compose service needs `init: true` (tini as PID 1) to reap the workers. Don't remove it.
+  - Without `auth_control_file` in the env (e.g. a manual run), `auth.py` decides inline.
 - **`pyrad` is imported lazily** inside the RADIUS functions, so the tests run without it.
 - **Hook scripts log to stderr** through `vpnlib.log()`, which ends up in `docker compose logs openvpn`.
 - **Client isolation is absolute, for both families.** Clients never reach each other, neither through tun0 → tun0 nor hairpinned through the upstream network (traffic arriving from outside with a VPN source address, `ip saddr` or `ip6 saddr`). The drop rules must stay before the accept rules in `nft-gen.py`. Don't reintroduce exceptions such as `peers`.
@@ -77,7 +82,7 @@ docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
 - Use only the stdlib `unittest`. Don't add pytest or other test dependencies.
 - Changes to the pool sync (`plan_ippool`, `ipv6_addresses`, `sync_pools`), the address checks or the session registry need a test in `openvpn/tests/test_vpnlib.py`. `sync_pools` is tested against a fake DB-API connection, and the RADIUS packets against a fake `pyrad`. The concurrency test runs only on Linux.
 - Changes to the firewall need an assertion on the output of `nft-gen.build_ruleset()`, including the rule order.
-- `tests/e2e.sh` is the end-to-end test. Run it on the Docker host against a running stack with the sample users and pools. It needs the bundled database with `SQL_SAMPLE_DATA=true`. It covers RADIUS and MySQL (view, password-free login log, grants), the pool snapshot and `vpn_ippool` contents, IPv4 and IPv6 address assignment, leases (held while connected, kept across a re-authentication, freed on disconnect), isolation for both families, RADIUS routes, disconnect, accounting and IPv6 transport. Run it after any change to the hooks, `server.conf`, the pool handling, the FreeRADIUS site or ippool queries, the firewall or compose, and extend it when you add behaviour.
+- `tests/e2e.sh` is the end-to-end test. Run it on the Docker host against a running stack with the sample users and pools. It needs the bundled database with `SQL_SAMPLE_DATA=true`. It covers RADIUS and MySQL (view, password-free login log, grants), the pool snapshot and `vpn_ippool` contents, IPv4 and IPv6 address assignment, leases (held while connected, kept across a re-authentication, freed on disconnect), isolation for both families, RADIUS routes, disconnect, accounting, IPv6 transport, deferred authentication (FreeRADIUS paused while a client stays reachable) and the pool admin tool. Run it after any change to the hooks, `server.conf`, the pool handling, the FreeRADIUS site or ippool queries, the firewall or compose, and extend it when you add behaviour.
 
 ## Operational pitfalls (learned on a real deployment)
 

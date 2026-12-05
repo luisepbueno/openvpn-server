@@ -3,6 +3,9 @@ services:
     build: ./openvpn
     image: local/openvpn-radius
     restart: unless-stopped
+    # tini as PID 1: it reaps the hooks' detached RADIUS workers (deferred
+    # auth, accounting), which OpenVPN, as PID 1, would leave as zombies.
+    init: true
     cap_add:
       - NET_ADMIN
     devices:

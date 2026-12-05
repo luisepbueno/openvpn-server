@@ -757,6 +757,127 @@ class TestNft(Base):
         self.assertNotIn("{ }", nftgen.build_ruleset(self.cfg))
 
 
+spec = importlib.util.spec_from_file_location("auth_hook", os.path.join(SCRIPTS, "auth.py"))
+auth_hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(auth_hook)
+
+
+class TestDeferredAuth(Base):
+    """auth.py: deferred decisions through auth_control_file."""
+
+    def setUp(self):
+        """Credentials file, control file and an isolated run dir; record the order of writes."""
+        super().setUp()
+        self.creds = os.path.join(self.dir, "creds")
+        with open(self.creds, "w") as f:
+            f.write("alice\nsecret\n")
+        self.control = os.path.join(self.dir, "control")
+        open(self.control, "w").close()   # OpenVPN creates it empty
+        self.env = {"untrusted_ip": "198.51.100.7", "untrusted_port": "40000", "auth_control_file": self.control}
+        self.events = []
+        self.background = []
+        save, write = vpnlib.save_session, vpnlib.write_control
+        patches = [
+            unittest.mock.patch.object(vpnlib, "RUN_DIR", self.dir),
+            unittest.mock.patch.object(vpnlib, "load_settings", lambda *a: {}),
+            unittest.mock.patch.object(vpnlib, "in_background", lambda name, fn: self.background.append(fn)),
+            unittest.mock.patch.object(vpnlib, "save_session",
+                                       lambda *a, **k: (self.events.append("session"), save(*a, **k))),
+            unittest.mock.patch.object(vpnlib, "write_control",
+                                       lambda *a: (self.events.append("control"), write(*a))),
+            unittest.mock.patch.object(vpnlib, "log", lambda *a: None),
+            unittest.mock.patch.object(vpnlib, "authenticate", self.fake_authenticate),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    radius = (True, {"Framed-Pool": ["staff"]})
+
+    def fake_authenticate(self, *a, **k):
+        """Fake RADIUS: answer with self.radius (or raise it)."""
+        if isinstance(self.radius, Exception):
+            raise self.radius
+        return self.radius
+
+    def run_auth(self, env=None, radius=None):
+        """Run auth.py's main() with the given RADIUS answer (or exception); return the exit code."""
+        if radius is not None:
+            self.radius = radius
+        with unittest.mock.patch.object(sys, "argv", ["auth.py", self.creds]):
+            return auth_hook.main(dict(env or self.env))
+
+    def control_value(self):
+        """What the background worker wrote into the control file."""
+        with open(self.control) as f:
+            return f.read()
+
+    def test_deferred_accept(self):
+        """Exit 2 at once; the worker saves the hand-off, then writes "1"."""
+        self.assertEqual(self.run_auth(), 2)
+        self.assertEqual(self.control_value(), "")      # nothing decided before the worker runs
+        self.assertEqual(len(self.background), 1)
+        self.background[0]()
+        self.assertEqual(self.control_value(), "1")
+        self.assertEqual(self.events, ["session", "control"])   # hand-off first
+        key = vpnlib.session_key({"untrusted_ip": "198.51.100.7", "untrusted_port": "40000"}, "untrusted")
+        self.assertEqual(vpnlib.pop_session(key)["username"], "alice")
+
+    def test_deferred_reject_and_radius_error(self):
+        """Access-Reject and RADIUS errors write "0", without a hand-off."""
+        for radius in ((False, {}), TimeoutError("no answer")):
+            with self.subTest(radius=radius):
+                self.background.clear()
+                self.events.clear()
+                self.assertEqual(self.run_auth(radius=radius), 2)
+                self.background[0]()
+                self.assertEqual(self.control_value(), "0")
+                self.assertEqual(self.events, ["control"])
+
+    def test_deferred_failure_still_decides(self):
+        """If the worker itself fails (e.g. the hand-off can't be written), it writes "0"."""
+        self.assertEqual(self.run_auth(), 2)
+        with unittest.mock.patch.object(vpnlib, "save_session", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.background[0]()
+        self.assertEqual(self.control_value(), "0")
+
+    def test_malformed_credentials_rejected_at_once(self):
+        """Malformed input is rejected inline (exit 1), without a worker."""
+        with open(self.creds, "w") as f:
+            f.write("al\x01ice\nsecret\n")
+        self.assertEqual(self.run_auth(), 1)
+        self.assertEqual(self.background, [])
+
+    def test_without_control_file_runs_inline(self):
+        """Without auth_control_file the check runs inline: 0 = accept, 1 = reject."""
+        env = {k: v for k, v in self.env.items() if k != "auth_control_file"}
+        self.assertEqual(self.run_auth(env), 0)
+        self.assertEqual(self.run_auth(env, radius=(False, {})), 1)
+        self.assertEqual(self.background, [])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork()")
+    def test_in_background_detaches(self):
+        """in_background() returns while the worker still runs; the worker finishes on its own."""
+        unittest.mock.patch.stopall()   # the real in_background and write_control
+        out = os.path.join(self.dir, "worker")
+
+        def slow():
+            """Write the file after a delay."""
+            time.sleep(1)
+            vpnlib.write_control(out, True)
+        t0 = time.monotonic()
+        vpnlib.in_background("test", slow)
+        self.assertLess(time.monotonic() - t0, 0.8)
+        self.assertFalse(os.path.exists(out))
+        deadline = time.monotonic() + 5
+        while not os.path.exists(out) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.05)
+        with open(out) as f:
+            self.assertEqual(f.read(), "1")
+
+
 # vpn-pool.py has a dash in its name too.
 spec = importlib.util.spec_from_file_location("vpnpool", os.path.join(SCRIPTS, "vpn-pool.py"))
 vpnpool = importlib.util.module_from_spec(spec)

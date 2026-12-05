@@ -685,6 +685,52 @@ def prune_sessions(run_dir=None):
 
 
 # --------------------------------------------------------------------------
+# Background work (deferred auth, accounting)
+# --------------------------------------------------------------------------
+# OpenVPN is single-threaded and waits for every hook script to exit; while
+# it waits, no client's traffic moves. Hooks therefore do RADIUS round trips
+# in a detached process and exit at once.
+
+def in_background(script, fn):
+    """Run fn() in a detached process; return at once in the caller.
+
+    Double fork: the hook's direct child exits immediately (and is reaped
+    here), so the worker is reparented to PID 1, which is tini (compose
+    `init: true`) and reaps it when it ends. setsid() detaches it from
+    OpenVPN's process group. fork() rather than a new program, so data such
+    as a password stays in memory and never appears in argv or the
+    environment. Any exception in fn is logged; the worker never returns
+    into the hook's code.
+    """
+    pid = os.fork()
+    if pid:
+        os.waitpid(pid, 0)
+        return
+    try:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        try:
+            fn()
+        except BaseException as e:  # even SystemExit: the worker must never fall through
+            log(script, f"background task failed: {e!r}")
+    finally:
+        os._exit(0)
+
+
+def write_control(path, accept):
+    """Write OpenVPN's deferred-decision file: "1" = accept, "0" = reject.
+
+    OpenVPN polls the file named in auth_control_file; it is created by
+    OpenVPN (as nobody, in tmp-dir), so the hooks can write it. Written in
+    one call, after everything the decision depends on (the hand-off for
+    client-connect) is in place.
+    """
+    with open(path, "w") as f:
+        f.write("1" if accept else "0")
+
+
+# --------------------------------------------------------------------------
 # RADIUS
 # --------------------------------------------------------------------------
 def settings_from_env(env):

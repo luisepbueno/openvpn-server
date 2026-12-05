@@ -41,6 +41,8 @@ FAILS=0
 cleanup() {
     for u in alice bob carol dave; do docker rm -f "$PREFIX-$u" >/dev/null 2>&1; done
     docker network rm "$NET" >/dev/null 2>&1
+    # Never leave FreeRADIUS frozen (deferred-authentication section).
+    $DC unpause freeradius >/dev/null 2>&1
     # The pool-admin section's temporary pool, if a check failed midway.
     sql_root "DELETE FROM vpn_pools WHERE name = 'e2etest'" >/dev/null 2>&1
     rm -rf "$WORK"
@@ -58,6 +60,13 @@ not() { ! "$@"; }
 
 # ping_from <user> <dst>: two pings from a test client (IPv4 or IPv6 dst).
 ping_from() { docker exec "$PREFIX-$1" ping -c2 -W2 "$2"; }
+# ping_steady <user> <dst>: 8 pings, one per second, every one answered,
+# none slower than 1 s. A stalled OpenVPN loses nothing (the kernel queues the
+# packets) but answers late, so the slowest round trip is what shows a stall.
+ping_steady() {
+    docker exec "$PREFIX-$1" ping -c8 -i1 -w10 "$2" >"$WORK/ping.txt" || return 1
+    awk -F/ '/^rtt/ { exit !($6 + 0 < 1000) }' "$WORK/ping.txt"
+}
 
 # ping_tunnel <user> <dst>: ping sent into tun0 whatever the client's routes
 # say. Split-tunnel clients would otherwise reach Docker addresses over their
@@ -179,6 +188,12 @@ for net in $(sql_root "SELECT cidr6 FROM vpn_pools WHERE cidr6 IS NOT NULL"); do
     check "host return route $net via br-vpn" sh -c "ip -6 route show $net | grep -q br-vpn"
 done
 check "pool snapshot data/vpn/pools.json has every pool"  snapshot_complete
+# Free the sample users' leftover leases from earlier runs. A login refused
+# while RADIUS was frozen (deferred-authentication section) can leave a lease
+# that FreeRADIUS assigned after the hook gave up; it would only expire after
+# 2 hours and upset this run's exact lease counts.
+sql_root "UPDATE vpn_ippool SET nas = '', pool_key = '', username = '', expiry_time = NOW() - INTERVAL 1 SECOND
+          WHERE username IN ('alice', 'bob', 'carol', 'dave')" >/dev/null
 
 echo "== address pool (vpn_ippool, filled by OpenVPN at startup)"
 # The sample pools are /24s: 254 hosts minus the gateway, and as many IPv6
@@ -330,6 +345,24 @@ check "... keeps her IPv4 address"             sh -c "[ \"\$1\" = \"\$2\" ]" _ "
 check "... keeps her IPv6 address"             sh -c "[ \"\$1\" = \"\$2\" ]" _ "$(vpn_ip6 alice)" "$A6"
 check "... and holds exactly her two leases"   sh -c "[ \"\$1\" = 2 ]" _ "$(lease_count alice)"
 check "... which are still hers in vpn_ippool" leased alice 6 "$A6"
+
+echo "== deferred authentication (RADIUS down: logins fail, tunnels keep working)"
+# FreeRADIUS is frozen while bob logs in. auth.py defers the decision, so
+# OpenVPN keeps forwarding carol's traffic (connected since the start, default
+# renegotiation) while bob's RADIUS request runs out of retries; a blocking
+# hook would stall the whole server for that time. bob is then refused
+# (fail-closed). alice is stopped first: her 15 s renegotiation would hit
+# the frozen RADIUS too, and a client-side short reneg-sec switches keys
+# before the server has authenticated them (an OpenVPN limitation).
+docker rm -f "$PREFIX-alice" >/dev/null 2>&1
+$DC pause freeradius >/dev/null 2>&1
+start_client bob client.ovpn
+sleep 1
+check "carol's tunnel keeps working while bob's login waits" ping_steady carol "$ADMINS_GW"
+check "bob is refused while RADIUS is down (fail-closed)" wait_for 20 sh -c "docker logs $PREFIX-bob 2>&1 | grep -q AUTH_FAILED"
+$DC unpause freeradius >/dev/null 2>&1
+zombies=$($DC exec -T openvpn sh -c 'cat /proc/[0-9]*/status 2>/dev/null' </dev/null | grep -c '^State:[[:space:]]*Z')
+check "no zombie processes left by the hooks' workers" sh -c "[ \"\$1\" = 0 ]" _ "$zombies"
 
 echo "== pool admin tool (host/vpn-pool.sh), without applying"
 # Adds a temporary pool, checks it is validated and reported as pending, and

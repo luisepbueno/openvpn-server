@@ -362,7 +362,8 @@ A client that disappears without saying goodbye (crash, network loss) is release
 
 ## Notes and limitations
 
-- **Authentication is synchronous.** OpenVPN waits for the RADIUS round-trip, which takes at most `RADIUS_TIMEOUT` × (`RADIUS_RETRIES` + 1), so 9 s by default. This is fine for hundreds of users. For high login rates, switch to deferred auth (`auth_control_file`).
+- **Authentication is deferred, so a slow RADIUS server stalls no tunnel.** OpenVPN is single-threaded and forwards no traffic while a hook script runs. `auth.py` therefore only checks the input, starts a background process and exits (code 2). That process asks RADIUS, which takes at most `RADIUS_TIMEOUT` × (`RADIUS_RETRIES` + 1), so 9 s by default, and then writes the decision into OpenVPN's `auth_control_file`. Accounting (Start and Stop) is sent from background processes too. A login that gets no decision fails after `hand-window` (60 s). The compose file runs the container with `init: true`, so these background processes are reaped when they end.
+- **A login that times out can leave an address leased.** If FreeRADIUS answers only after the hook gave up (e.g. it was stuck and then caught up on queued requests), it still assigns the addresses, and nobody uses them. They are freed when the lease expires (2 hours) or when openvpn restarts.
 - **RADIUS re-checks the password on every TLS renegotiation** (hourly). A user who is disabled in RADIUS is therefore dropped within an hour. Session lengths are enforced through `Session-Timeout`.
 - **Only one session per user by default.** A second login kicks the first. Uncomment `duplicate-cn` in `server.conf` to allow several devices per user.
 - **One group per user.** Users who need a different mix of routes need their own group.
