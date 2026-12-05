@@ -26,7 +26,8 @@ def main():
     """Release the lease of the disconnecting client and report the session.
 
     Steps:
-      1. find and remove the lease by the client's VPN IP
+      1. find and remove the lease by the client's VPN IPv4 address (this
+         also frees the session's IPv6 address, stored in the same lease)
       2. log the session statistics
       3. send Accounting-Stop with the session id and Class saved at connect
          time (failures are logged, never fatal)
@@ -53,14 +54,16 @@ def main():
         "bytes_sent": int(env.get("bytes_sent", 0)),
         "duration": int(env.get("time_duration", 0)),
     }
-    vpnlib.log(NAME, f"{username!r} released {ip} (pool {lease.get('pool')}), "
+    vpnlib.log(NAME, f"{username!r} released {ip}"
+                     + (f" and {lease['ipv6']}" if lease.get("ipv6") else "") + f" (pool {lease.get('pool')}), "
                      f"rx={stats['bytes_received']} tx={stats['bytes_sent']} t={stats['duration']}s")
     try:
         peer = env.get("trusted_ip") or env.get("trusted_ip6")
         # Use the username and session id stored in the lease so Stop matches
         # the Start that connect.py sent.
         vpnlib.accounting(vpnlib.load_settings(), "Stop", lease["username"], lease["session_id"],
-                          framed_ip=ip, calling_station=peer, class_hex=lease.get("class", []),
+                          framed_ip=ip, framed_ip6=lease.get("ipv6"), calling_station=peer,
+                          class_hex=lease.get("class", []),
                           stats=stats)
     except Exception as e:
         vpnlib.log(NAME, f"Accounting-Stop failed for {username!r}: {e!r}")

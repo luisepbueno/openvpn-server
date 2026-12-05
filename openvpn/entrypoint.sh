@@ -22,13 +22,15 @@ python3 "$SCRIPTS/vpnlib.py" write-settings
 
 # Firewall: client isolation only; no NAT (the upstream firewall sees real
 # client addresses and enforces policy). VPN clients can never reach the
-# container's own Docker network (where FreeRADIUS lives) or the RADIUS
-# server, even when it is external.
+# container's own Docker network (where FreeRADIUS lives), IPv4 and IPv6, or
+# the RADIUS server, even when it is external.
 DENY=""
-DOCKER_NET=$(ip -4 route show dev eth0 scope link | awk 'NR==1{print $1}') || true
-[ -n "$DOCKER_NET" ] && DENY="--deny $DOCKER_NET"
-RADIUS_IP=$(getent ahostsv4 "${RADIUS_SERVER:-freeradius}" | awk 'NR==1{print $1}') || true
-[ -n "$RADIUS_IP" ] && DENY="$DENY --deny $RADIUS_IP/32"
+for net in $(ip -4 route show dev eth0 scope link | awk '{print $1}')            $(ip -6 route show dev eth0 proto kernel | awk '$1 !~ /^fe80:/ {print $1}'); do
+    DENY="$DENY --deny $net"
+done
+# All addresses of the RADIUS server; skip IPv4-mapped IPv6 duplicates.
+RADIUS_IPS=$(getent ahosts "${RADIUS_SERVER:-freeradius}" | awk '$1 !~ /^::ffff:/ {print $1}' | sort -u) || true
+for ip in $RADIUS_IPS; do DENY="$DENY --deny $ip"; done
 # shellcheck disable=SC2086
 python3 "$SCRIPTS/nft-gen.py" $DENY > "$RUN/ruleset.nft"
 nft -f "$RUN/ruleset.nft"
@@ -36,11 +38,23 @@ nft -f "$RUN/ruleset.nft"
 chown -R nobody:nogroup "$RUN"
 chmod 700 "$RUN"
 
+# "<gw> <netmask> [<gw6>/<len> <remote6> [<supernet6>]]" from pools.json
 set -- $(python3 "$SCRIPTS/vpnlib.py" server-args)
 GATEWAY=$1
 NETMASK=$2
-echo "entrypoint: tun0 $GATEWAY/$NETMASK, RADIUS ${RADIUS_SERVER:-freeradius} (${RADIUS_IP:-unresolved}), blocked for clients:${DENY:- nothing}"
+IPV6_ARGS=""
+if [ $# -ge 4 ]; then
+    # IPv6 in the tunnel needs IPv6 enabled and forwarding on in this
+    # container (compose sets both through sysctls).
+    if [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)" != "1" ]; then
+        echo "entrypoint: supernet6 is set but IPv6 forwarding is off in the container" >&2
+        exit 1
+    fi
+    IPV6_ARGS="--ifconfig-ipv6 $3 $4"
+    # tun0 can carry at most a /64 on-link; route the rest of supernet6.
+    [ $# -lt 5 ] || IPV6_ARGS="$IPV6_ARGS --route-ipv6 $5"
+fi
+echo "entrypoint: tun0 $GATEWAY/$NETMASK${3:+ and $3}, RADIUS ${RADIUS_SERVER:-freeradius} ($(echo $RADIUS_IPS)), blocked for clients:${DENY:- nothing}"
 
-exec openvpn --config /etc/openvpn/server.conf \
-    --ifconfig "$GATEWAY" "$NETMASK" \
-    --push "route-gateway $GATEWAY"
+# shellcheck disable=SC2086
+exec openvpn --config /etc/openvpn/server.conf     --ifconfig "$GATEWAY" "$NETMASK"     --push "route-gateway $GATEWAY"     $IPV6_ARGS

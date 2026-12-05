@@ -5,7 +5,8 @@ The hook scripts (auth.py, connect.py, disconnect.py) are deliberately thin;
 all real logic lives here so it can be unit-tested without OpenVPN or RADIUS:
 
 - pools.json loading/validation
-- IP lease store (JSON file guarded by an flock, keyed by VPN IP)
+- IP lease store (JSON file guarded by an flock, keyed by the VPN IPv4
+  address; the session's IPv6 address is stored in the same lease)
 - hand-off of RADIUS reply attributes from auth -> client-connect
 - RADIUS authentication / accounting (pyrad, imported lazily)
 
@@ -18,7 +19,8 @@ Login flow and where each piece is used:
 
 CLI (used by entrypoint.sh and for troubleshooting):
     vpnlib.py check            validate pools.json
-    vpnlib.py server-args      print "<gateway> <netmask>" for --ifconfig
+    vpnlib.py server-args      print "<gateway> <netmask> [<gateway6>/<len> <remote6> [<supernet6>]]"
+                               for --ifconfig / --ifconfig-ipv6 / --route-ipv6
     vpnlib.py write-settings   write RADIUS settings from env to settings.json
     vpnlib.py leases           print the current IP leases
 """
@@ -28,6 +30,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import sys
 import time
 
@@ -63,6 +66,21 @@ def log(script, msg):
 # --------------------------------------------------------------------------
 # pools.json
 # --------------------------------------------------------------------------
+def _network(value, version, what):
+    """Parse value as an IPv4 (version 4) or IPv6 (version 6) network.
+
+    Raises ConfigError naming `what` when it isn't one, so pools.json errors
+    say which setting is wrong.
+    """
+    try:
+        net = ipaddress.ip_network(value)
+    except (TypeError, ValueError) as e:
+        raise ConfigError(f"{what}: {e}")
+    if net.version != version:
+        raise ConfigError(f"{what}: {value} is not an IPv{version} network")
+    return net
+
+
 def load_pools(path=None):
     """Load and validate pools.json; return the parsed configuration.
 
@@ -70,11 +88,14 @@ def load_pools(path=None):
     overlapping or unreachable addresses. Checks performed:
       - supernet is a valid IPv4 network and the gateway lies inside it
         (gateway defaults to the first host of the supernet)
+      - the same for supernet6 / gateway6 when IPv6 is configured
       - pool names are simple identifiers (they are used as RADIUS values
         and in log text)
       - every pool lies inside the supernet, does not contain the gateway and
-        does not overlap another pool
-      - push_routes / dns entries parse as networks / addresses
+        does not overlap another pool; the same for cidr6 against supernet6
+        (a pool's cidr6 is optional: pools without it are IPv4-only)
+      - push_routes / dns entries parse as networks / addresses; IPv6 ones
+        are only allowed in pools that have a cidr6
       - default_pool refers to a defined pool
       - the removed "allow" / "peers" keys are not used (see below)
 
@@ -86,8 +107,10 @@ def load_pools(path=None):
 
     Returns a dict:
         {"supernet": IPv4Network, "gateway": IPv4Address,
+         "supernet6": IPv6Network | None, "gateway6": IPv6Address | None,
          "default_pool": str | None,
-         "pools": {name: {"network", "push_routes", "dns", "redirect_gateway"}}}
+         "pools": {name: {"network", "network6", "push_routes",
+                          "push_routes6", "dns", "dns6", "redirect_gateway"}}}
 
     Raises ConfigError with a human-readable message on any problem.
     """
@@ -98,10 +121,9 @@ def load_pools(path=None):
     except (OSError, ValueError) as e:
         raise ConfigError(f"cannot read {path}: {e}")
 
-    try:
-        supernet = ipaddress.IPv4Network(raw["supernet"])
-    except (KeyError, ValueError) as e:
-        raise ConfigError(f"invalid supernet: {e}")
+    if "supernet" not in raw:
+        raise ConfigError("invalid supernet: missing")
+    supernet = _network(raw["supernet"], 4, "invalid supernet")
     try:
         gateway = ipaddress.IPv4Address(raw.get("gateway") or next(supernet.hosts()))
     except ValueError as e:
@@ -109,35 +131,76 @@ def load_pools(path=None):
     if gateway not in supernet:
         raise ConfigError(f"gateway {gateway} is outside supernet {supernet}")
 
+    # IPv6 is optional: without supernet6 the VPN is IPv4-only.
+    supernet6 = gateway6 = None
+    if raw.get("supernet6"):
+        supernet6 = _network(raw["supernet6"], 6, "invalid supernet6")
+        try:
+            gateway6 = ipaddress.IPv6Address(raw.get("gateway6") or supernet6.network_address + 1)
+        except ValueError as e:
+            raise ConfigError(f"invalid gateway6: {e}")
+        if gateway6 not in supernet6:
+            raise ConfigError(f"gateway6 {gateway6} is outside supernet6 {supernet6}")
+
     pools = {}
     for name, p in (raw.get("pools") or {}).items():
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
             raise ConfigError(f"invalid pool name {name!r}")
-        try:
-            net = ipaddress.IPv4Network(p["cidr"])
-        except (KeyError, ValueError) as e:
-            raise ConfigError(f"pool {name}: invalid cidr: {e}")
-        if not net.subnet_of(supernet):
-            raise ConfigError(f"pool {name}: {net} is not inside supernet {supernet}")
-        if gateway in net:
-            raise ConfigError(f"pool {name}: {net} contains the gateway {gateway}")
-        for other_name, other in pools.items():
-            if net.overlaps(other["network"]):
-                raise ConfigError(f"pool {name}: {net} overlaps pool {other_name}")
         for removed in ("allow", "peers"):
             if removed in p:
                 raise ConfigError(f"pool {name}: {removed!r} is no longer supported; traffic "
                                   f"policy belongs on the upstream firewall (remove the key)")
+
+        if "cidr" not in p:
+            raise ConfigError(f"pool {name}: invalid cidr: missing")
+        net = _network(p["cidr"], 4, f"pool {name}: invalid cidr")
+        if not net.subnet_of(supernet):
+            raise ConfigError(f"pool {name}: {net} is not inside supernet {supernet}")
+        if gateway in net:
+            raise ConfigError(f"pool {name}: {net} contains the gateway {gateway}")
+
+        net6 = None
+        if p.get("cidr6"):
+            if supernet6 is None:
+                raise ConfigError(f"pool {name}: cidr6 needs a top-level supernet6")
+            net6 = _network(p["cidr6"], 6, f"pool {name}: invalid cidr6")
+            if not net6.subnet_of(supernet6):
+                raise ConfigError(f"pool {name}: {net6} is not inside supernet6 {supernet6}")
+            # OpenVPN accepts IPv6 prefix lengths /64../124 on a tun device.
+            if net6.prefixlen > 124:
+                raise ConfigError(f"pool {name}: {net6} is too small (at most /124)")
+            # gateway6 + 1 is the server's ifconfig-ipv6 "remote" address.
+            for reserved in (gateway6, gateway6 + 1):
+                if reserved in net6:
+                    raise ConfigError(f"pool {name}: {net6} contains the reserved address {reserved}")
+
+        for other_name, other in pools.items():
+            if net.overlaps(other["network"]):
+                raise ConfigError(f"pool {name}: {net} overlaps pool {other_name}")
+            if net6 and other["network6"] and net6.overlaps(other["network6"]):
+                raise ConfigError(f"pool {name}: {net6} overlaps pool {other_name}")
+
+        # Routes and DNS servers may mix IPv4 and IPv6 entries.
+        routes, routes6, dns, dns6 = [], [], [], []
         try:
-            # push_routes: kept as networks, build_client_config needs address + mask
-            routes = [ipaddress.IPv4Network(c) for c in p.get("push_routes", [])]
-            dns = [str(ipaddress.IPv4Address(d)) for d in p.get("dns", [])]
+            for c in p.get("push_routes", []):
+                r = ipaddress.ip_network(c)
+                (routes if r.version == 4 else routes6).append(r)
+            for d in p.get("dns", []):
+                a = ipaddress.ip_address(d)
+                (dns if a.version == 4 else dns6).append(str(a))
         except ValueError as e:
             raise ConfigError(f"pool {name}: {e}")
+        if (routes6 or dns6) and net6 is None:
+            raise ConfigError(f"pool {name}: IPv6 routes or DNS servers need a cidr6")
+
         pools[name] = {
             "network": net,
+            "network6": net6,
             "push_routes": routes,
+            "push_routes6": routes6,
             "dns": dns,
+            "dns6": dns6,
             "redirect_gateway": bool(p.get("redirect_gateway", False)),
         }
 
@@ -148,7 +211,9 @@ def load_pools(path=None):
     if default is not None and default not in pools:
         raise ConfigError(f"default_pool {default!r} is not a defined pool")
 
-    return {"supernet": supernet, "gateway": gateway, "default_pool": default, "pools": pools}
+    return {"supernet": supernet, "gateway": gateway,
+            "supernet6": supernet6, "gateway6": gateway6,
+            "default_pool": default, "pools": pools}
 
 
 def resolve_pool(cfg, framed_pool):
@@ -157,74 +222,109 @@ def resolve_pool(cfg, framed_pool):
     Returns framed_pool if it names a defined pool; otherwise falls back to
     cfg["default_pool"], which may be None. None means "refuse the client"
     (fail-closed: users without a valid group never get an address).
+    The same pool supplies both the IPv4 and (if configured) IPv6 address.
     """
     if framed_pool and framed_pool in cfg["pools"]:
         return framed_pool
     return cfg["default_pool"]
 
 
-def parse_framed_route(value):
-    """Parse a RADIUS Framed-Route value and return its destination network.
+def parse_framed_route(value, version=4):
+    """Parse a RADIUS route value and return its destination network.
 
-    RFC 2865 format: "<prefix>[/<len>] [<gateway> [<metric> ...]]", e.g.
-    "10.255.255.1/32 0.0.0.0 1". Only the destination is used: the route
-    always points into the tunnel, so the gateway and metrics are ignored.
-    A prefix without a length is a host route (/32). Host bits are masked
-    off ("10.1.2.3/24" -> 10.1.2.0/24) instead of being rejected, because
-    RADIUS servers commonly send routes that way.
+    Handles Framed-Route (version 4, RFC 2865) and Framed-IPv6-Route
+    (version 6, RFC 3162). Both use the form
+    "<prefix>[/<len>] [<gateway> [<metric> ...]]", e.g.
+    "10.255.255.1/32 0.0.0.0 1" or "2001:db8:ffff::1/128 :: 1".
+    Only the destination is used: the route always points into the tunnel,
+    so the gateway and metrics are ignored. A prefix without a length is a
+    host route (/32 or /128). Host bits are masked off ("10.1.2.3/24" ->
+    10.1.2.0/24) instead of being rejected, because RADIUS servers commonly
+    send routes that way.
 
-    Raises ValueError for anything that is not an IPv4 prefix.
+    Raises ValueError for anything that is not a prefix of that IP version.
     """
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("empty Framed-Route")
+        raise ValueError("empty route")
     dest = value.split()[0]
     if "/" not in dest:
-        dest += "/32"
-    return ipaddress.IPv4Network(dest, strict=False)
+        dest += "/32" if version == 4 else "/128"
+    net = ipaddress.ip_network(dest, strict=False)
+    if net.version != version:
+        raise ValueError(f"not an IPv{version} prefix")
+    return net
 
 
 def client_routes(cfg, pool_name, attrs, warn=None):
-    """Return the routes to push to a client: pool routes + RADIUS routes.
+    """Return (ipv4_routes, ipv6_routes) to push to a client.
 
-    Combines the pool's "push_routes" from pools.json with every RADIUS
-    Framed-Route the user received, without duplicates, in that order.
-    RADIUS routes are skipped (and reported through warn(msg)) when they:
+    Each list starts with the pool's push_routes of that family and adds the
+    user's RADIUS routes (Framed-Route for IPv4, Framed-IPv6-Route for IPv6),
+    without duplicates. RADIUS routes are skipped (and reported through
+    warn(msg)) when they:
       - can't be parsed;
-      - are a default route (0.0.0.0/0): full tunneling is the pool's
+      - are a default route (0.0.0.0/0 or ::/0): full tunneling is the pool's
         "redirect_gateway" setting, and a plain default route would also
         steal the route to the VPN server itself;
-      - overlap the VPN supernet: those addresses are on-link already, and
-        pushing them could break the client's route to the gateway.
+      - overlap the VPN supernet of their family: those addresses are on-link
+        already, and pushing them could break the client's route to the gateway;
+      - are IPv6 while the pool has no cidr6: the client would have no IPv6
+        address in the tunnel to use them with.
     A bad route never refuses the login; the client just doesn't get it.
     """
-    routes = list(cfg["pools"][pool_name]["push_routes"])
-    for value in attrs.get("Framed-Route", []):
-        try:
-            net = parse_framed_route(value)
-        except ValueError as e:
-            reason = f"invalid ({e})"
-        else:
-            if net.prefixlen == 0:
-                reason = "default route; use redirect_gateway in pools.json instead"
-            elif net.overlaps(cfg["supernet"]):
-                reason = f"overlaps the VPN supernet {cfg['supernet']}"
+    pool = cfg["pools"][pool_name]
+    result = {4: list(pool["push_routes"]), 6: list(pool["push_routes6"])}
+    for attr, version, supernet in (("Framed-Route", 4, cfg["supernet"]),
+                                    ("Framed-IPv6-Route", 6, cfg["supernet6"])):
+        for value in attrs.get(attr, []):
+            try:
+                net = parse_framed_route(value, version)
+            except ValueError as e:
+                reason = f"invalid ({e})"
             else:
-                if net not in routes:
-                    routes.append(net)
-                continue
-        if warn:
-            warn(f"ignoring Framed-Route {value!r}: {reason}")
-    return routes
+                if version == 6 and pool["network6"] is None:
+                    reason = "the pool has no IPv6 (cidr6)"
+                elif net.prefixlen == 0:
+                    reason = "default route; use redirect_gateway in pools.json instead"
+                elif supernet is not None and net.overlaps(supernet):
+                    reason = f"overlaps the VPN supernet {supernet}"
+                else:
+                    if net not in result[version]:
+                        result[version].append(net)
+                    continue
+            if warn:
+                warn(f"ignoring {attr} {value!r}: {reason}")
+    return result[4], result[6]
 
 
-def build_client_config(cfg, pool_name, ip, attrs, warn=None):
+def ipv6_netbits(net):
+    """Prefix length to put on a tun device for an address in net.
+
+    OpenVPN only accepts IPv6 prefix lengths from /64 to /124 in
+    --ifconfig-ipv6 (and in pushed ifconfig-ipv6), so a larger supernet6 such
+    as a /48 can't be on-link the way the IPv4 /16 is. The prefix length is
+    clamped into that range; what lies outside it is reached through an
+    explicit route-ipv6 instead (see build_client_config and server-args).
+    """
+    return min(max(net.prefixlen, 64), 124)
+
+
+def build_client_config(cfg, pool_name, ip, attrs, warn=None, ip6=None):
     """Build the lines client-connect writes to OpenVPN's dynamic config file.
 
     - ifconfig-push uses the *supernet* netmask (not the pool's /24) so the
-      client always has an on-link route to the gateway, whatever pool it is in.
-    - redirect-gateway and DNS pushes come from the pool's settings.
-    - Routes are the pool's push_routes plus the user's RADIUS Framed-Route
-      values (see client_routes; warn receives messages about skipped ones).
+      client always has an on-link route to the gateway, whatever pool it is
+      in. For IPv6 (when the client got an address, ip6) that is not
+      possible beyond a /64 (see ipv6_netbits): ifconfig-ipv6-push uses the
+      pool's prefix length, and a route-ipv6 for supernet6 reaches the
+      gateway.
+    - redirect_gateway pools send all traffic through the VPN, IPv6 included.
+      Pools without IPv6 get "block-ipv6" as well: the client's IPv6 traffic
+      is then rejected instead of leaking past the VPN.
+    - Routes are the pool's push_routes plus the user's RADIUS Framed-Route /
+      Framed-IPv6-Route values (see client_routes; warn receives messages
+      about skipped ones).
+    - DNS servers are pushed as DNS (IPv4) or DNS6 (IPv6) options.
     - A RADIUS Session-Timeout becomes OpenVPN's per-client session-timeout,
       which disconnects the client after that many seconds.
 
@@ -233,12 +333,26 @@ def build_client_config(cfg, pool_name, ip, attrs, warn=None):
     """
     pool = cfg["pools"][pool_name]
     lines = [f"ifconfig-push {ip} {cfg['supernet'].netmask}"]
+    if ip6:
+        bits = ipv6_netbits(pool["network6"])
+        lines.append(f"ifconfig-ipv6-push {ip6}/{bits} {cfg['gateway6']}")
+        if cfg["supernet6"].prefixlen < bits:
+            lines.append(f'push "route-ipv6 {cfg["supernet6"]}"')
     if pool["redirect_gateway"]:
-        lines.append('push "redirect-gateway def1 bypass-dhcp"')
-    for net in client_routes(cfg, pool_name, attrs, warn):
+        lines.append('push "redirect-gateway def1 ipv6 bypass-dhcp"')
+        if not ip6:
+            lines.append('push "block-ipv6"')
+    routes4, routes6 = client_routes(cfg, pool_name, attrs, warn)
+    for net in routes4:
         lines.append(f'push "route {net.network_address} {net.netmask}"')
+    if ip6:
+        for net in routes6:
+            lines.append(f'push "route-ipv6 {net}"')
     for d in pool["dns"]:
         lines.append(f'push "dhcp-option DNS {d}"')
+    if ip6:
+        for d in pool["dns6"]:
+            lines.append(f'push "dhcp-option DNS6 {d}"')
     timeout = first(attrs.get("Session-Timeout"))
     if timeout:
         lines.append(f"session-timeout {int(timeout)}")
@@ -255,21 +369,23 @@ def first(values):
 
 
 # --------------------------------------------------------------------------
-# Lease store: {"10.8.1.1": {"pool": ..., "username": ..., ...}}
+# Lease store: {"10.8.1.1": {"pool": ..., "ipv6": "2001:db8:8:1::a3f1", ...}}
 #
 # One JSON file shared by all hook invocations. OpenVPN may run several hook
 # scripts at nearly the same time, so every read-modify-write happens under an
-# exclusive flock on a separate lock file.
+# exclusive flock on a separate lock file. Each session has one lease, keyed
+# by its IPv4 address; its IPv6 address (if any) is stored inside it, so a
+# disconnect always frees both.
 # --------------------------------------------------------------------------
 @contextlib.contextmanager
 def _leases(run_dir=None):
     """Context manager giving exclusive, read-modify-write access to the leases.
 
-    Yields the lease dict (VPN IP -> lease metadata). On normal exit of the
-    `with` block the dict is written back atomically (temp file + rename, so a
-    crash never leaves a half-written file). If the block raises, nothing is
-    written, so a failed operation leaves the store unchanged.
-    The lock is released when the lock file is closed.
+    Yields the lease dict (VPN IPv4 address -> lease metadata). On normal exit
+    of the `with` block the dict is written back atomically (temp file +
+    rename, so a crash never leaves a half-written file). If the block
+    raises, nothing is written, so a failed operation leaves the store
+    unchanged. The lock is released when the lock file is closed.
     """
     run_dir = run_dir or RUN_DIR
     path = os.path.join(run_dir, "leases.json")
@@ -288,22 +404,59 @@ def _leases(run_dir=None):
         os.replace(tmp, path)
 
 
-def allocate(cfg, pool_name, meta, run_dir=None):
-    """Lease the lowest free address of a pool and return it as a string.
+# Prefixes with at most this many addresses are scanned in order; larger ones
+# (e.g. a /64) get random addresses.
+_SEQUENTIAL_LIMIT = 4096
 
-    meta (username, session id, ...) is stored with the lease so disconnect.py
-    can send accounting for it later. The network and broadcast addresses are
-    never handed out (ipaddress.hosts() skips them).
-    Raises PoolExhausted when every host address is taken.
+
+def _pick_ipv6(net, used):
+    """Choose a free IPv6 address in net, independently of the IPv4 address.
+
+    Large prefixes (a /64 has 2^64 addresses) get a random interface ID, so
+    addresses are unique per session and not guessable. Small prefixes are
+    scanned in order. Never returns the subnet-router anycast address (the
+    prefix's first address) or the reserved anycast range at the top of the
+    prefix (RFC 2526, last 128 addresses). Returns None when nothing is free.
     """
-    net = cfg["pools"][pool_name]["network"]
+    size = net.num_addresses
+    if size > _SEQUENTIAL_LIMIT:
+        for _ in range(100):  # collisions are practically impossible
+            candidate = str(net.network_address + 1 + secrets.randbelow(size - 129))
+            if candidate not in used:
+                return candidate
+        return None
+    last = size - 129 if size > 256 else size - 1
+    for offset in range(1, last + 1):
+        candidate = str(net.network_address + offset)
+        if candidate not in used:
+            return candidate
+    return None
+
+
+def allocate(cfg, pool_name, meta, run_dir=None):
+    """Lease addresses for a new session and return (ipv4, ipv6_or_None).
+
+    IPv4: the lowest free address of the pool (the network and broadcast
+    addresses are never handed out; ipaddress.hosts() skips them).
+    IPv6: only for pools with a cidr6, chosen independently by _pick_ipv6.
+    meta (username, session id, ...) is stored with the lease so disconnect.py
+    can send accounting for it later.
+    Raises PoolExhausted when either family has no free address left; then
+    nothing is leased.
+    """
+    pool = cfg["pools"][pool_name]
+    net, net6 = pool["network"], pool["network6"]
     with _leases(run_dir) as leases:
-        for host in net.hosts():
-            ip = str(host)
-            if ip not in leases:
-                leases[ip] = {"pool": pool_name, **meta}
-                return ip
-    raise PoolExhausted(f"pool {pool_name} ({net}) has no free addresses")
+        ip = next((str(h) for h in net.hosts() if str(h) not in leases), None)
+        if ip is None:
+            raise PoolExhausted(f"pool {pool_name} ({net}) has no free addresses")
+        ip6 = None
+        if net6 is not None:
+            ip6 = _pick_ipv6(net6, {l.get("ipv6") for l in leases.values()})
+            if ip6 is None:
+                raise PoolExhausted(f"pool {pool_name} ({net6}) has no free IPv6 addresses")
+        leases[ip] = {"pool": pool_name, "ipv6": ip6, **meta}
+        return ip, ip6
 
 
 def release(ip, run_dir=None):
@@ -498,12 +651,13 @@ def authenticate(settings, username, password, calling_station=None):
 
 
 def accounting(settings, status, username, session_id, framed_ip=None,
-               calling_station=None, class_hex=(), stats=None):
+               calling_station=None, class_hex=(), stats=None, framed_ip6=None):
     """Send an Accounting-Request.
 
     status      'Start' (from connect.py) or 'Stop' (from disconnect.py)
     session_id  Acct-Session-Id; Start and Stop of one session must match
-    framed_ip   VPN address assigned to the client
+    framed_ip   VPN IPv4 address assigned to the client
+    framed_ip6  VPN IPv6 address, if any (Framed-IPv6-Address, RFC 6911)
     class_hex   Class values from the Access-Accept (hex); RFC 2865 says
                 they must be echoed back unchanged in accounting
     stats       only for Stop: {"bytes_received", "bytes_sent", "duration"}
@@ -521,6 +675,8 @@ def accounting(settings, status, username, session_id, framed_ip=None,
     req["Service-Type"] = "Framed-User"
     if framed_ip:
         req["Framed-IP-Address"] = framed_ip
+    if framed_ip6:
+        req["Framed-IPv6-Address"] = framed_ip6
     if calling_station:
         req["Calling-Station-Id"] = calling_station
     for h in class_hex:
@@ -553,11 +709,25 @@ def main(argv):
         if cmd == "check":
             cfg = load_pools()
             for name, p in cfg["pools"].items():
-                print(f"pool {name}: {p['network']}")
-            print(f"gateway {cfg['gateway']}/{cfg['supernet'].prefixlen}, default_pool={cfg['default_pool']}")
+                print(f"pool {name}: {p['network']}" + (f", {p['network6']}" if p["network6"] else ""))
+            print(f"gateway {cfg['gateway']}/{cfg['supernet'].prefixlen}"
+                  + (f", gateway6 {cfg['gateway6']}/{cfg['supernet6'].prefixlen}" if cfg["supernet6"] else "")
+                  + f", default_pool={cfg['default_pool']}")
         elif cmd == "server-args":
+            # "<gw> <netmask>" for --ifconfig, plus "<gw6>/<len> <remote6>" for
+            # --ifconfig-ipv6 when IPv6 is configured, plus "<supernet6>" for
+            # --route-ipv6 when the supernet is larger than what can be put
+            # on tun0 (see ipv6_netbits). The remote address (gateway6 + 1)
+            # is only a formality of the option in server mode; load_pools
+            # keeps it out of every pool.
             cfg = load_pools()
-            print(cfg["gateway"], cfg["supernet"].netmask)
+            out = [str(cfg["gateway"]), str(cfg["supernet"].netmask)]
+            if cfg["supernet6"]:
+                bits = ipv6_netbits(cfg["supernet6"])
+                out += [f"{cfg['gateway6']}/{bits}", str(cfg["gateway6"] + 1)]
+                if cfg["supernet6"].prefixlen < bits:
+                    out.append(str(cfg["supernet6"]))
+            print(*out)
         elif cmd == "write-settings":
             settings = settings_from_env(os.environ)
             path = os.path.join(RUN_DIR, "settings.json")

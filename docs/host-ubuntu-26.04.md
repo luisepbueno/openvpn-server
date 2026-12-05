@@ -74,13 +74,18 @@ Then run the checks in [README.md](../README.md#testing-end-to-end). `apt instal
 # in /opt/vpn/.env
 UPLINK_GATEWAY=192.0.2.1          # OPNsense address on the transfer network
 UPLINK_INTERFACE=enp0s8           # only if the kernel can't work it out
+UPLINK_GATEWAY6=2001:db8:ff::1    # OPNsense IPv6 address there (or its fe80:: address...)
+UPLINK_INTERFACE6=enp0s8          # ...which then needs the interface)
 ```
 ```sh
 systemctl restart vpn-routes && sh host/vpn-routes.sh status
 ip route get 1.1.1.1 from 10.8.1.1 iif br-vpn      # should show "via <UPLINK_GATEWAY> ... table 100"
+ip -6 route get 2606:4700:4700::1111 from 2001:db8:8:1::1 iif br-vpn   # "via <UPLINK_GATEWAY6> ... table 100"
 ```
 
 If the transfer interface is configured with netplan, give it its address only, without a default route. The host's own traffic keeps using its normal default route, and only traffic from the VPN is sent to OPNsense.
+
+**IPv6.** `vpn-routes` turns on IPv6 forwarding (also persist it, see section 8). With forwarding on, the kernel stops processing router advertisements on interfaces with `accept_ra=1`, so a SLAAC default route would expire. Ubuntu's netplan/systemd-networkd handles RAs itself and sets `accept_ra=0`, so it isn't affected. `vpn-routes` warns if an interface depends on kernel RAs: set `net.ipv6.conf.<iface>.accept_ra=2` for it. Clients reach the server over IPv6 only if the host has a global IPv6 address. Set it as `VPN_PUBLIC_HOST6` in `.env` so profiles include it.
 
 Notes:
 - **Copy every file before the first `docker compose up`.** Compose refuses to start when a mounted config file is missing. Older versions of this project instead let Docker create an empty root-owned *directory* in its place. If `freeradius/authorize` or another config path is a directory, delete it and copy the real file.
@@ -97,7 +102,9 @@ sudo ufw allow 1194/udp                 # VPN_PORT
 sudo ufw enable
 ```
 
-**Docker and ufw:** Docker writes its own iptables rules for published ports, and those rules bypass ufw's INPUT chain. That's harmless here, because this stack publishes only the VPN port and FreeRADIUS publishes nothing. Two rules follow from it:
+ufw filters IPv6 too (`IPV6=yes` in `/etc/default/ufw`, the default), so these rules cover both families.
+
+**Docker and ufw:** Docker writes its own iptables and ip6tables rules for published ports, and those rules bypass ufw's INPUT chain. That's harmless here, because this stack publishes only the VPN port and FreeRADIUS publishes nothing. Two rules follow from it:
 - Never add `ports:` to the `freeradius` service.
 - Filter other containers on this host in the `DOCKER-USER` chain, not with ufw.
 
@@ -107,9 +114,10 @@ sudo ufw enable
 
   ```sh
   sudo ufw allow from 10.8.0.0/16 to 10.255.255.1 port 443 proto tcp
+  sudo ufw allow from 2001:db8:8::/48 to 2001:db8:ffff::1 port 443 proto tcp   # supernet6
   ```
 
-- **SSH:** `ufw limit 22/tcp` lets VPN clients reach SSH on all host addresses. Restrict it if they shouldn't, e.g. `sudo ufw deny from 10.8.0.0/16 to any port 22` placed before the limit rule (`ufw insert 1 …`).
+- **SSH:** `ufw limit 22/tcp` lets VPN clients reach SSH on all host addresses. Restrict it if they shouldn't, e.g. `sudo ufw deny from 10.8.0.0/16 to any port 22` and the same for `supernet6`, placed before the limit rule (`ufw insert 1 …`).
 
 If the host runs at a cloud provider, apply the same rules in its security group or network firewall. That is, allow SSH from admin networks only and UDP `VPN_PORT` from anywhere.
 
@@ -200,6 +208,9 @@ net.ipv4.conf.all.log_martians = 1
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.tcp_syncookies = 1
 
+# Routing for the VPN's IPv6 prefix (vpn-routes also sets it at runtime)
+net.ipv6.conf.all.forwarding = 1
+
 # Kernel
 kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
@@ -214,7 +225,7 @@ sudo sysctl --system
 
 Two settings must stay as they are:
 
-- **`net.ipv4.ip_forward`:** Docker needs it, and the host forwards VPN traffic between the container and OPNsense.
+- **`net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding`:** Docker needs them, and the host forwards VPN traffic between the container and OPNsense.
 - **`rp_filter` at Ubuntu's default of `2` (loose):** don't set it to `1` (strict). With `UPLINK_GATEWAY`, replies to VPN clients come in on the uplink interface, while the host's own default route points elsewhere, and strict reverse-path filtering drops them. `send_redirects = 0` above is also what you want on a router: the host shouldn't tell VPN clients' peers to bypass it.
 
 ## 9. AppArmor and auditing
@@ -250,7 +261,7 @@ sudo augenrules --load
 
 - [ ] `sudo ufw status verbose` shows only SSH (limited), the VPN port, and any rules you added for VPN access to host services.
 - [ ] `systemctl is-active vpn-routes` is `active`, and `sh /opt/vpn/host/vpn-routes.sh status` shows the return route (plus the uplink rule if `UPLINK_GATEWAY` is set).
-- [ ] OPNsense has a static route for `10.8.0.0/16` via this host, and rules per pool subnet.
+- [ ] OPNsense has static routes for `10.8.0.0/16` and `supernet6` via this host, and rules per pool subnet (IPv4 and IPv6).
 - [ ] `sudo ss -tulpn` shows no unexpected listeners. sshd should be the only one: with `userland-proxy: false`, the VPN port is forwarded by iptables, so no listening process shows up for it.
 - [ ] `docker compose ps` shows no published ports for `freeradius`.
 - [ ] Password SSH login is refused: `ssh -o PubkeyAuthentication=no <host>`.

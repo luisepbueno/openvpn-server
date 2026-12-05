@@ -3,7 +3,10 @@
 In the container:  docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
 Locally:           python -m unittest discover -s openvpn/tests -v
 """
+import contextlib
 import importlib.util
+import io
+import ipaddress
 import json
 import multiprocessing
 import os
@@ -30,14 +33,18 @@ spec = importlib.util.spec_from_file_location("nftgen", os.path.join(SCRIPTS, "n
 nftgen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(nftgen)
 
-# Valid baseline config. "tiny" is a /30 (2 usable hosts) to test exhaustion
-# and has a pool route to test route merging.
+# Valid baseline config. "staff" is dual-stack (random IPv6 in a /64);
+# "tiny" is IPv4-only, a /30 (2 usable hosts) to test exhaustion, and has a
+# pool route to test route merging.
 BASE = {
     "supernet": "10.8.0.0/16",
     "gateway": "10.8.0.1",
+    "supernet6": "2001:db8:8::/48",
+    "gateway6": "2001:db8:8::1",
     "default_pool": None,
     "pools": {
-        "staff": {"cidr": "10.8.1.0/24", "redirect_gateway": True, "dns": ["1.1.1.1"]},
+        "staff": {"cidr": "10.8.1.0/24", "cidr6": "2001:db8:8:1::/64", "redirect_gateway": True,
+                  "dns": ["1.1.1.1", "2606:4700:4700::1111"], "push_routes": ["2001:db8:50::/48"]},
         "tiny": {"cidr": "10.8.2.0/30", "push_routes": ["192.168.50.0/24"]},
     },
 }
@@ -58,7 +65,7 @@ def _alloc_worker(args):
     """
     run_dir, pools_path = args
     cfg = vpnlib.load_pools(pools_path)
-    return vpnlib.allocate(cfg, "staff", {"username": "u"}, run_dir=run_dir)
+    return vpnlib.allocate(cfg, "staff", {"username": "u"}, run_dir=run_dir)  # (ipv4, ipv6)
 
 
 class Base(unittest.TestCase):
@@ -78,13 +85,18 @@ class Base(unittest.TestCase):
     def bad(self, **changes):
         """Assert that BASE with the given changes is rejected by load_pools.
 
-        Keyword "pool_<anything>" updates the "staff" pool with the given dict;
-        any other keyword replaces that top-level key.
+        Keyword "pool_<anything>" updates the "staff" pool with the given dict,
+        "tiny_<anything>" the "tiny" pool; any other keyword replaces that
+        top-level key (None deletes it).
         """
         cfg = json.loads(json.dumps(BASE))  # deep copy
         for k, v in changes.items():
             if k.startswith("pool_"):
                 cfg["pools"]["staff"].update(v)
+            elif k.startswith("tiny_"):
+                cfg["pools"]["tiny"].update(v)
+            elif v is None:
+                cfg.pop(k, None)
             else:
                 cfg[k] = v
         with self.assertRaises(vpnlib.ConfigError):
@@ -115,6 +127,26 @@ class TestConfig(Base):
         """default_pool must name a defined pool."""
         self.bad(default_pool="nope")
 
+    def test_ipv6_config(self):
+        """IPv6 settings load as networks/addresses, split by family."""
+        staff = self.cfg["pools"]["staff"]
+        self.assertEqual(str(staff["network6"]), "2001:db8:8:1::/64")
+        self.assertEqual(staff["dns"], ["1.1.1.1"])
+        self.assertEqual(staff["dns6"], ["2606:4700:4700::1111"])
+        self.assertEqual([str(r) for r in staff["push_routes6"]], ["2001:db8:50::/48"])
+        self.assertIsNone(self.cfg["pools"]["tiny"]["network6"])
+
+    def test_ipv6_validation(self):
+        """Bad IPv6 settings are rejected like their IPv4 counterparts."""
+        self.bad(supernet6=None)                                  # cidr6 without supernet6
+        self.bad(pool_x={"cidr6": "2001:db8:9:1::/64"})           # outside supernet6
+        self.bad(pool_x={"cidr6": "2001:db8:8::/64"})             # contains gateway6
+        self.bad(pool_x={"cidr6": "10.8.1.0/24"})                 # not IPv6
+        self.bad(pool_x={"cidr6": "2001:db8:8:1::/125"})          # too small for OpenVPN
+        self.bad(tiny_x={"cidr6": "2001:db8:8:1::/80"})           # overlaps staff
+        self.bad(tiny_x={"dns": ["2606:4700:4700::1111"]})        # IPv6 DNS, IPv4-only pool
+        self.bad(tiny_x={"push_routes": ["2001:db8:50::/48"]})    # IPv6 route, IPv4-only pool
+
     def test_removed_filter_keys_rejected(self):
         """The old per-pool "allow"/"peers" filters fail loudly instead of being ignored."""
         self.bad(pool_x={"allow": ["0.0.0.0/0"]})
@@ -134,26 +166,54 @@ class TestLeases(Base):
 
     def test_allocate_release_reuse(self):
         """Lowest free address first, exhaustion raises, released IPs are reused."""
-        a = vpnlib.allocate(self.cfg, "tiny", {"username": "a"}, run_dir=self.dir)
-        b = vpnlib.allocate(self.cfg, "tiny", {"username": "b"}, run_dir=self.dir)
+        a, a6 = vpnlib.allocate(self.cfg, "tiny", {"username": "a"}, run_dir=self.dir)
+        b, _ = vpnlib.allocate(self.cfg, "tiny", {"username": "b"}, run_dir=self.dir)
         self.assertEqual((a, b), ("10.8.2.1", "10.8.2.2"))
+        self.assertIsNone(a6)  # IPv4-only pool
         with self.assertRaises(vpnlib.PoolExhausted):
             vpnlib.allocate(self.cfg, "tiny", {"username": "c"}, run_dir=self.dir)
         self.assertEqual(vpnlib.release(a, run_dir=self.dir)["username"], "a")
         self.assertIsNone(vpnlib.release(a, run_dir=self.dir))
-        self.assertEqual(vpnlib.allocate(self.cfg, "tiny", {"username": "c"}, run_dir=self.dir), a)
+        self.assertEqual(vpnlib.allocate(self.cfg, "tiny", {"username": "c"}, run_dir=self.dir)[0], a)
 
     def test_pools_are_independent(self):
         """Each pool allocates from its own subnet."""
-        self.assertEqual(vpnlib.allocate(self.cfg, "staff", {}, run_dir=self.dir), "10.8.1.1")
-        self.assertEqual(vpnlib.allocate(self.cfg, "tiny", {}, run_dir=self.dir), "10.8.2.1")
+        self.assertEqual(vpnlib.allocate(self.cfg, "staff", {}, run_dir=self.dir)[0], "10.8.1.1")
+        self.assertEqual(vpnlib.allocate(self.cfg, "tiny", {}, run_dir=self.dir)[0], "10.8.2.1")
+
+    def test_ipv6_allocated_independently(self):
+        """Dual-stack pools lease a random, unique IPv6 address stored in the same lease."""
+        net6 = self.cfg["pools"]["staff"]["network6"]
+        got = [vpnlib.allocate(self.cfg, "staff", {}, run_dir=self.dir) for _ in range(20)]
+        v6 = [ipaddress.IPv6Address(ip6) for _, ip6 in got]
+        self.assertEqual(len(set(v6)), 20)
+        for a in v6:
+            self.assertIn(a, net6)
+            self.assertNotEqual(a, net6.network_address)  # subnet-router anycast
+        # Not simply derived from the IPv4 host number.
+        self.assertNotEqual(str(v6[0]), "2001:db8:8:1::1")
+        ip, ip6 = got[0]
+        self.assertEqual(vpnlib.list_leases(run_dir=self.dir)[ip]["ipv6"], ip6)
+        self.assertEqual(vpnlib.release(ip, run_dir=self.dir)["ipv6"], ip6)
+
+    def test_ipv6_exhaustion_leases_nothing(self):
+        """A full IPv6 prefix refuses the session without taking an IPv4 address."""
+        cfg = json.loads(json.dumps(BASE))
+        cfg["pools"]["staff"]["cidr6"] = "2001:db8:8:1::/124"   # 15 usable addresses
+        cfg = vpnlib.load_pools(write_cfg(self.dir, cfg))
+        for _ in range(15):
+            vpnlib.allocate(cfg, "staff", {}, run_dir=self.dir)
+        with self.assertRaises(vpnlib.PoolExhausted):
+            vpnlib.allocate(cfg, "staff", {}, run_dir=self.dir)
+        self.assertEqual(len(vpnlib.list_leases(run_dir=self.dir)), 15)
 
     @unittest.skipIf(os.name == "nt", "flock needs POSIX")
     def test_concurrent_allocations_are_unique(self):
-        """40 allocations from 8 parallel processes never hand out an IP twice."""
+        """40 allocations from 8 parallel processes never hand out an address twice."""
         with multiprocessing.get_context("fork").Pool(8) as p:
-            ips = p.map(_alloc_worker, [(self.dir, self.pools_path)] * 40)
-        self.assertEqual(len(set(ips)), 40)
+            got = p.map(_alloc_worker, [(self.dir, self.pools_path)] * 40)
+        self.assertEqual(len({ip for ip, _ in got}), 40)
+        self.assertEqual(len({ip6 for _, ip6 in got}), 40)
         self.assertEqual(len(vpnlib.list_leases(run_dir=self.dir)), 40)
 
 
@@ -190,11 +250,27 @@ class TestClientConfig(Base):
     """Lines written to OpenVPN's client-connect config file."""
 
     def test_staff(self):
-        """Supernet netmask, redirect-gateway and DNS for a full-tunnel pool."""
-        lines = vpnlib.build_client_config(self.cfg, "staff", "10.8.1.7", {})
+        """Supernet netmask, redirect-gateway (incl. IPv6) and DNS for a full-tunnel pool."""
+        lines = vpnlib.build_client_config(self.cfg, "staff", "10.8.1.7", {}, ip6="2001:db8:8:1::abcd")
         self.assertEqual(lines[0], "ifconfig-push 10.8.1.7 255.255.0.0")
-        self.assertIn('push "redirect-gateway def1 bypass-dhcp"', lines)
+        # OpenVPN takes /64../124 only: the pool's /64, plus a route to the /48.
+        self.assertEqual(lines[1], "ifconfig-ipv6-push 2001:db8:8:1::abcd/64 2001:db8:8::1")
+        self.assertEqual(lines[2], 'push "route-ipv6 2001:db8:8::/48"')
+        self.assertIn('push "redirect-gateway def1 ipv6 bypass-dhcp"', lines)
+        self.assertNotIn('push "block-ipv6"', lines)
         self.assertIn('push "dhcp-option DNS 1.1.1.1"', lines)
+        self.assertIn('push "dhcp-option DNS6 2606:4700:4700::1111"', lines)
+        self.assertIn('push "route-ipv6 2001:db8:50::/48"', lines)
+
+    def test_ipv4_only_full_tunnel_blocks_ipv6(self):
+        """A redirect_gateway pool without IPv6 blocks the client's IPv6 instead of leaking it."""
+        cfg = json.loads(json.dumps(BASE))
+        cfg["pools"]["tiny"]["redirect_gateway"] = True
+        cfg = vpnlib.load_pools(write_cfg(self.dir, cfg))
+        lines = vpnlib.build_client_config(cfg, "tiny", "10.8.2.1", {})
+        self.assertIn('push "redirect-gateway def1 ipv6 bypass-dhcp"', lines)
+        self.assertIn('push "block-ipv6"', lines)
+        self.assertFalse(any("ifconfig-ipv6-push" in l for l in lines))
 
     def test_routes_and_timeout(self):
         """Split-tunnel routes are pushed and Session-Timeout becomes session-timeout."""
@@ -212,40 +288,108 @@ class TestClientConfig(Base):
                                   'push "route 10.255.255.1 255.255.255.255"',
                                   'push "route 172.16.0.0 255.240.0.0"'])
 
+    def test_radius_ipv6_routes(self):
+        """Framed-IPv6-Route values are pushed as route-ipv6 after the pool's IPv6 routes."""
+        attrs = {"Framed-IPv6-Route": ["2001:db8:ffff::1/128", "2001:db8:aaaa::/48 :: 1", "2001:db8:50::/48"]}
+        lines = vpnlib.build_client_config(self.cfg, "staff", "10.8.1.7", attrs, ip6="2001:db8:8:1::5")
+        routes6 = [l for l in lines if l.startswith('push "route-ipv6 ')]
+        self.assertEqual(routes6, ['push "route-ipv6 2001:db8:8::/48"',
+                                   'push "route-ipv6 2001:db8:50::/48"',
+                                   'push "route-ipv6 2001:db8:ffff::1/128"',
+                                   'push "route-ipv6 2001:db8:aaaa::/48"'])
+
     def test_bad_radius_routes_skipped_with_warning(self):
-        """Invalid, default and VPN-overlapping routes are dropped and reported."""
+        """Invalid, default and VPN-overlapping routes are dropped and reported, per family."""
         warnings = []
-        attrs = {"Framed-Route": ["garbage", "0.0.0.0/0", "10.8.5.0/24", "10.255.255.1/32"]}
-        routes = vpnlib.client_routes(self.cfg, "staff", attrs, warn=warnings.append)
-        self.assertEqual([str(r) for r in routes], ["10.255.255.1/32"])
-        self.assertEqual(len(warnings), 3)
+        attrs = {"Framed-Route": ["garbage", "0.0.0.0/0", "10.8.5.0/24", "10.255.255.1/32", "2001:db8::/32"],
+                 "Framed-IPv6-Route": ["::/0", "2001:db8:8:5::/64", "10.0.0.0/8", "2001:db8:ffff::1"]}
+        routes4, routes6 = vpnlib.client_routes(self.cfg, "staff", attrs, warn=warnings.append)
+        self.assertEqual([str(r) for r in routes4], ["10.255.255.1/32"])
+        self.assertEqual([str(r) for r in routes6], ["2001:db8:50::/48", "2001:db8:ffff::1/128"])
+        self.assertEqual(len(warnings), 7)
+
+    def test_ipv6_routes_skipped_for_ipv4_only_pool(self):
+        """An IPv4-only pool gets no IPv6 routes, and the skip is reported."""
+        warnings = []
+        _, routes6 = vpnlib.client_routes(self.cfg, "tiny", {"Framed-IPv6-Route": ["2001:db8:ffff::1/128"]},
+                                          warn=warnings.append)
+        self.assertEqual(routes6, [])
+        self.assertIn("no IPv6", warnings[0])
 
     def test_parse_framed_route(self):
-        """RFC 2865 forms: optional length (default /32), gateway/metric ignored, host bits masked."""
+        """RFC 2865/3162 forms: optional length (/32, /128), gateway/metric ignored, host bits masked."""
         self.assertEqual(str(vpnlib.parse_framed_route("10.255.255.1")), "10.255.255.1/32")
         self.assertEqual(str(vpnlib.parse_framed_route("10.1.2.3/24 0.0.0.0 1")), "10.1.2.0/24")
-        with self.assertRaises(ValueError):
-            vpnlib.parse_framed_route("")
+        self.assertEqual(str(vpnlib.parse_framed_route("2001:db8:ffff::1", 6)), "2001:db8:ffff::1/128")
+        self.assertEqual(str(vpnlib.parse_framed_route("2001:db8::1/64 :: 1", 6)), "2001:db8::/64")
+        for bad, version in (("", 4), ("2001:db8::/64", 4), ("10.0.0.0/8", 6)):
+            with self.assertRaises(ValueError):
+                vpnlib.parse_framed_route(bad, version)
+
+
+class TestCli(Base):
+    """vpnlib.py command-line interface used by entrypoint.sh."""
+
+    def server_args(self, cfg):
+        """Run `vpnlib.py server-args` against cfg and return its output fields."""
+        old = vpnlib.POOLS_FILE
+        vpnlib.POOLS_FILE = write_cfg(self.dir, cfg)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(vpnlib.main(["vpnlib.py", "server-args"]), 0)
+            return out.getvalue().split()
+        finally:
+            vpnlib.POOLS_FILE = old
+
+    def test_server_args_dual_stack(self):
+        """IPv4 gateway and mask, then the IPv6 gateway/len and remote address."""
+        self.assertEqual(self.server_args(BASE),
+                         ["10.8.0.1", "255.255.0.0", "2001:db8:8::1/64", "2001:db8:8::2", "2001:db8:8::/48"])
+
+    def test_ipv6_netbits(self):
+        """Prefix lengths are clamped into OpenVPN's /64../124 range."""
+        for net, bits in (("2001:db8::/48", 64), ("2001:db8::/64", 64), ("2001:db8::/112", 112),
+                          ("2001:db8::/124", 124), ("2001:db8::/126", 124)):
+            self.assertEqual(vpnlib.ipv6_netbits(ipaddress.ip_network(net)), bits)
+
+    def test_server_args_ipv4_only(self):
+        """Without supernet6 only the IPv4 fields are printed."""
+        cfg = json.loads(json.dumps(BASE))
+        del cfg["supernet6"], cfg["gateway6"], cfg["pools"]["staff"]["cidr6"]
+        cfg["pools"]["staff"]["dns"] = ["1.1.1.1"]
+        cfg["pools"]["staff"]["push_routes"] = []
+        self.assertEqual(self.server_args(cfg), ["10.8.0.1", "255.255.0.0"])
 
 
 class TestNft(Base):
     """Generated nftables ruleset."""
 
     def test_ruleset(self):
-        """Isolation and deny rules exist, come before the accepts, and there is no NAT."""
-        rs = nftgen.build_ruleset(self.cfg, deny=["172.30.0.0/24"])
+        """Isolation and deny rules exist for both families, come before the accepts, and there is no NAT."""
+        rs = nftgen.build_ruleset(self.cfg, deny=["172.30.0.0/24", "fd00:172:30::/64"])
         direct = 'iifname "tun0" oifname "tun0" drop'
         hairpin = 'iifname != "tun0" oifname "tun0" ip saddr 10.8.0.0/16 drop'
+        hairpin6 = 'iifname != "tun0" oifname "tun0" ip6 saddr 2001:db8:8::/48 drop'
         deny_out = 'iifname "tun0" ip daddr { 172.30.0.0/24 } drop'
+        deny_out6 = 'iifname "tun0" ip6 daddr { fd00:172:30::/64 } drop'
         deny_in = 'oifname "tun0" ip saddr { 172.30.0.0/24 } drop'
+        deny_in6 = 'oifname "tun0" ip6 saddr { fd00:172:30::/64 } drop'
         egress = 'iifname "tun0" ip saddr 10.8.0.0/16 accept'
+        egress6 = 'iifname "tun0" ip6 saddr 2001:db8:8::/48 accept'
         ingress = 'iifname != "tun0" oifname "tun0" accept'
-        for rule in (direct, hairpin, deny_out, deny_in, egress, ingress):
+        ordered = (direct, hairpin, hairpin6, deny_out, deny_in, deny_out6, deny_in6, egress, egress6, ingress)
+        for rule in ordered:
             self.assertIn(rule, rs)
-        order = [rs.index(r) for r in (direct, hairpin, deny_out, deny_in, egress, ingress)]
+        order = [rs.index(r) for r in ordered]
         self.assertEqual(order, sorted(order))
         self.assertNotIn("masquerade", rs)
         self.assertNotIn("nat", rs)
+
+    def test_ipv4_only_ruleset_has_no_ip6_rules(self):
+        """Without supernet6 no ip6 rules are generated (IPv6 from clients is simply dropped)."""
+        cfg = dict(self.cfg, supernet6=None)
+        self.assertNotIn("ip6", nftgen.build_ruleset(cfg, deny=["fd00:172:30::/64"]))
 
     def test_ruleset_without_deny(self):
         """No empty "{ }" set (an nft syntax error) when nothing is denied."""

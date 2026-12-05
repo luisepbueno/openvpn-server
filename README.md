@@ -1,25 +1,27 @@
 # OpenVPN + FreeRADIUS with per-group subnets
 
-A single OpenVPN instance listens on one UDP port. Users log in with a username and password that FreeRADIUS checks. The RADIUS reply decides two things:
-- **`Framed-Pool`**: which subnet the user lands in;
-- **`Framed-Route`**: which routes their client installs.
+A single OpenVPN instance listens on one UDP port, over IPv4 and IPv6. Users log in with a username and password that FreeRADIUS checks. The RADIUS reply decides two things:
+- **`Framed-Pool`**: which subnet the user lands in (an IPv4 subnet, plus an IPv6 one if the pool has it);
+- **`Framed-Route` / `Framed-IPv6-Route`**: which routes their client installs.
 
 VPN traffic is **routed without NAT** to an upstream firewall (e.g. OPNsense), which decides what each user may reach.
 
 ```
-client ──UDP 1194──> openvpn container (tun0 10.8.0.1/16)
+client ──UDP 1194 (IPv4 or IPv6)──> openvpn container (tun0 10.8.0.1/16, 2001:db8:8::1/64)
                        auth.py       ── Access-Request ──> freeradius
                                      <─ Accept + Framed-Pool="staff", Framed-Route="10.255.255.1/32"
-                       connect.py    -> IP from pool "staff" (10.8.1.0/24), push routes, Accounting-Start
-                       disconnect.py -> release IP + Accounting-Stop
+                       connect.py    -> IPv4 + IPv6 from pool "staff" (10.8.1.0/24, 2001:db8:8:1::/64),
+                                        push routes, Accounting-Start
+                       disconnect.py -> release IPs + Accounting-Stop
 
 client traffic ─> tun0 ─> container (client isolation only) ─> Docker host ─> upstream firewall (OPNsense)
                                                                 (routes: host/vpn-routes.sh)
 ```
 
-- **Pools** are /24 slices of one supernet ([openvpn/pools.json](openvpn/pools.json)). Every client gets the supernet mask, so the gateway 10.8.0.1 is always reachable.
-- **Routes come from two places:** the pool's `push_routes` and the user's RADIUS `Framed-Route` attributes. They're merged without duplicates.
-- **The upstream firewall makes the policy decisions.** Traffic isn't NATed, so it sees each client's real address (`10.8.1.x` = staff, `10.8.2.x` = contractors, …) and can filter per group or per user.
+- **Pools** are slices of one supernet ([openvpn/pools.json](openvpn/pools.json)): a /24 of `10.8.0.0/16`, and optionally a /64 of the IPv6 `supernet6` (`2001:db8:8::/48` in the sample). Every client gets the IPv4 supernet mask, so the gateway 10.8.0.1 is always reachable. For IPv6 it also gets a route to `supernet6`, which reaches the gateway `2001:db8:8::1`.
+- **IPv6 is optional, per pool.** A pool with `cidr6` hands out an IPv6 address as well. That address is independent of the IPv4 one: a random interface ID, so it can't be guessed from the IPv4 address. Pools without `cidr6` are IPv4-only.
+- **Routes come from two places:** the pool's `push_routes` and the user's RADIUS `Framed-Route` / `Framed-IPv6-Route` attributes. They're merged without duplicates.
+- **The upstream firewall makes the policy decisions.** Traffic isn't NATed, so it sees each client's real address (`10.8.1.x` / `2001:db8:8:1::/64` = staff, `10.8.2.x` / `2001:db8:8:2::/64` = contractors, …) and can filter per group or per user.
 - **The container enforces only what the upstream firewall can't:**
   - **Client isolation:** VPN clients never reach each other, neither directly nor hairpinned back through the upstream network.
   - **The Docker network is off limits:** clients can't reach FreeRADIUS or anything else on the container's own Docker network.
@@ -31,7 +33,7 @@ client traffic ─> tun0 ─> container (client isolation only) ─> Docker host
 
 | Path | Purpose |
 |---|---|
-| `docker-compose.yml` | `openvpn` + `freeradius` on a private network (172.30.0.0/24) |
+| `docker-compose.yml` | `openvpn` + `freeradius` on a private dual-stack network (172.30.0.0/24, fd00:172:30::/64) |
 | `openvpn/server.conf` | OpenVPN 2.6 server config |
 | `openvpn/pools.json` | Subnets and per-pool client settings (routes, DNS, redirect-gateway) |
 | `openvpn/scripts/` | Hook scripts (`auth.py`, `connect.py`, `disconnect.py`), `vpnlib.py`, `nft-gen.py`, `radtest.py` |
@@ -50,15 +52,16 @@ Any Linux host that runs Docker will do. It needs:
 - **A TUN device**, `/dev/net/tun`. The `tun` kernel module must be loaded.
 - **Permission for the container to use `NET_ADMIN`.** Rootless Docker and some locked-down platforms don't allow it.
 - **The VPN port (`VPN_PORT`, UDP) reachable from your clients,** through every firewall and any cloud security group in between.
-- **IP forwarding** (Docker enables it) and **systemd**, for the routing unit below. Without systemd, run `host/vpn-routes.sh up` from your own boot scripts.
+- **IP forwarding** (Docker enables it for IPv4; `host/vpn-routes.sh` turns it on for IPv6) and **systemd**, for the routing unit below. Without systemd, run `host/vpn-routes.sh up` from your own boot scripts.
+- **For IPv6:** Docker Engine 27 or later, where IPv6 networks and `ip6tables` work without extra daemon settings (the compose network has `enable_ipv6: true`). IPv6 *transport* also needs a global IPv6 address on the host. The tunnel's IPv6 works without one, as long as the upstream router routes `supernet6` to the host.
 
 For a step-by-step host install and hardening guide, see [docs/host-ubuntu-26.04.md](docs/host-ubuntu-26.04.md).
 
 ## Routing (no NAT)
 
-VPN clients keep their `10.8.x.x` addresses all the way to the upstream firewall. Three things make that work:
+VPN clients keep their `10.8.x.x` and `2001:db8:8:…` addresses all the way to the upstream firewall. Three things make that work:
 
-1. **On the Docker host:** a return route `10.8.0.0/16 via 172.30.0.10 dev br-vpn`. Optionally, a policy route sends traffic *from* the VPN to a specific next hop (`UPLINK_GATEWAY` in `.env`), such as an OPNsense on a transfer network that isn't the host's default gateway. Destinations on the host itself are still delivered locally. [host/vpn-routes.sh](host/vpn-routes.sh) sets both up. Install it once as a systemd unit, which also re-applies the routes when Docker restarts:
+1. **On the Docker host:** return routes `10.8.0.0/16 via 172.30.0.10 dev br-vpn` and `2001:db8:8::/48 via fd00:172:30::10 dev br-vpn`. Optionally, policy routes send traffic *from* the VPN to a specific next hop (`UPLINK_GATEWAY` / `UPLINK_GATEWAY6` in `.env`), such as an OPNsense on a transfer network that isn't the host's default gateway. Destinations on the host itself are still delivered locally. [host/vpn-routes.sh](host/vpn-routes.sh) sets all of this up, and also turns on IPv6 forwarding. Install it once as a systemd unit, which also re-applies the routes when Docker restarts:
 
    ```sh
    install -m 644 host/vpn-routes.service /etc/systemd/system/   # adjust paths inside if not in /opt/vpn
@@ -69,16 +72,16 @@ VPN clients keep their `10.8.x.x` addresses all the way to the upstream firewall
    `docker compose down` deletes the `br-vpn` bridge and the routes with it. After the next `up`, run `systemctl restart vpn-routes`.
 
 2. **On the upstream firewall / router:**
-   - a static route `10.8.0.0/16` via the Docker host's address on that network;
+   - static routes `10.8.0.0/16` and `supernet6` via the Docker host's IPv4 and IPv6 addresses on that network;
    - rules per group subnet (or per user address) for what VPN clients may reach;
-   - outbound NAT for `10.8.0.0/16` if clients need internet access. On OPNsense, the automatic outbound NAT only covers its own networks, so add a manual or hybrid rule.
+   - outbound NAT for `10.8.0.0/16` if clients need internet access. On OPNsense, the automatic outbound NAT only covers its own networks, so add a manual or hybrid rule. IPv6 needs no NAT, provided `supernet6` is a real prefix from your allocation (the sample's `2001:db8::/32` is the documentation prefix and is not routable on the internet).
 
-3. **On the Docker host's own firewall:** VPN traffic *to the host itself* passes the host's INPUT chain, so services on the host need rules for `10.8.0.0/16`. With ufw, ping is allowed by default, but `ufw allow from 10.8.0.0/16 to 10.255.255.1 port 443 proto tcp` would be needed for HTTPS. Traffic *through* the host is accepted by Docker's own forwarding rules.
+3. **On the Docker host's own firewall:** VPN traffic *to the host itself* passes the host's INPUT chain, so services on the host need rules for the VPN prefixes. With ufw, ping is allowed by default, but `ufw allow from 10.8.0.0/16 to 10.255.255.1 port 443 proto tcp` (and the same for `supernet6`) would be needed for HTTPS. Traffic *through* the host is accepted by Docker's own forwarding rules.
 
 ## First start
 
 ```sh
-cp .env.example .env               # set RADIUS_SECRET (openssl rand -hex 32) and VPN_PUBLIC_HOST
+cp .env.example .env               # set RADIUS_SECRET (openssl rand -hex 32), VPN_PUBLIC_HOST (and VPN_PUBLIC_HOST6)
 docker compose build
 docker compose run --rm --no-deps --entrypoint init-pki.sh openvpn   # once, before "up"
 docker compose up -d
@@ -88,20 +91,34 @@ docker compose exec -T openvpn make-profile.sh > client.ovpn
 
 Once the stack is running, use `docker compose exec` (not `run`) for anything in the `openvpn` service. `run` starts a second container, which fails with `Address already in use` because the service has a fixed IP. `-T` matters when redirecting output: without it, Docker allocates a TTY and the file gets Windows line endings.
 
-Give `client.ovpn` to users. They connect with their RADIUS username and password. [examples/client.sample.conf](examples/client.sample.conf) explains every option in it, plus optional client-side settings: a stored credentials file, IPv6 leak blocking, and systemd-resolved DNS.
+Give `client.ovpn` to users. They connect with their RADIUS username and password. If `VPN_PUBLIC_HOST6` is set, the profile lists the server's IPv6 address as a second `remote`, which clients try when the first fails. [examples/client.sample.conf](examples/client.sample.conf) explains every option in it, plus optional client-side settings: a stored credentials file and systemd-resolved DNS.
 
 ## Managing pools
 
 Edit [openvpn/pools.json](openvpn/pools.json), then run `docker compose restart openvpn`. A restart disconnects everyone, and clients reconnect automatically.
 
 ```jsonc
-"contractors": {
-  "cidr": "10.8.2.0/24",                 // must be inside "supernet", must not overlap other pools
-  "redirect_gateway": false,              // true = all client traffic goes through the VPN
-  "push_routes": ["192.168.50.0/24"],     // routes for everyone in this pool (RADIUS can add more)
-  "dns": []                               // pushed DNS servers
+"supernet": "10.8.0.0/16",                // all IPv4 pools live in here
+"gateway": "10.8.0.1",                    // the server's tun0 address
+"supernet6": "2001:db8:8::/48",           // optional: all IPv6 pools live in here
+"gateway6": "2001:db8:8::1",              // optional, defaults to the first address of supernet6
+"pools": {
+  "contractors": {
+    "cidr": "10.8.2.0/24",                // must be inside "supernet", must not overlap other pools
+    "cidr6": "2001:db8:8:2::/64",         // optional; inside "supernet6", /64 to /124
+    "redirect_gateway": false,            // true = all client traffic (IPv4 and IPv6) goes through the VPN
+    "push_routes": ["192.168.50.0/24"],   // routes for everyone in this pool, IPv4 or IPv6 (RADIUS can add more)
+    "dns": []                             // pushed DNS servers, IPv4 or IPv6
+  }
 }
 ```
+
+IPv6 details:
+- **Prefix lengths are limited.** OpenVPN only accepts IPv6 prefixes from /64 to /124 on a tun device. tun0 therefore gets `gateway6/64`, and the rest of `supernet6` is reached through a route, on the server and on each client.
+- **Use /64 pools.** Addresses in a /64 are random. Smaller pools hand out addresses in order.
+- **IPv6 settings need an IPv6 pool.** IPv6 routes and DNS servers are only allowed in pools with `cidr6`.
+- **IPv4-only full-tunnel pools block IPv6.** A `redirect_gateway` pool without `cidr6` (like `admins` in the sample) pushes `block-ipv6`, so the client's IPv6 traffic is rejected instead of leaking past the VPN.
+- **Removing `supernet6` and every `cidr6` turns IPv6 in the tunnel off.** The listener stays dual-stack.
 
 There's no per-pool firewall here: the upstream firewall filters by pool subnet. The old `allow` and `peers` keys are rejected with an error, so no one assumes a filter is active when it isn't.
 
@@ -113,6 +130,7 @@ Validate the file before restarting, with `docker compose exec openvpn python3 /
 
 The VPN only needs one thing from RADIUS: an Access-Accept that carries `Framed-Pool = "<pool name>"`. Three optional attributes are also used:
 - **`Framed-Route`:** a route pushed to the client. Send one attribute per route, in the RFC 2865 form `"<prefix>/<len> [<gateway> <metric>]"`, e.g. `"10.255.255.1/32"`. Only the prefix is used, since the route always points into the tunnel. Routes that can't be parsed, a default route (`0.0.0.0/0`; use the pool's `redirect_gateway` instead), or routes overlapping the VPN subnet are skipped and logged. The login still succeeds.
+- **`Framed-IPv6-Route`:** the same for IPv6 (RFC 3162), e.g. `"2001:db8:ffff::1/128"`. It is skipped, and logged, for users in a pool without `cidr6`.
 - **`Session-Timeout`:** maximum session length in seconds.
 - **`Class`:** echoed back in accounting.
 
@@ -125,6 +143,7 @@ Changes take effect at the user's next login.
 ```sql
 INSERT INTO radgroupreply (groupname, attribute, op, value) VALUES ('staff', 'Framed-Pool', ':=', 'staff');
 INSERT INTO radgroupreply (groupname, attribute, op, value) VALUES ('staff', 'Framed-Route', '+=', '10.255.255.1/32');
+INSERT INTO radgroupreply (groupname, attribute, op, value) VALUES ('staff', 'Framed-IPv6-Route', '+=', '2001:db8:ffff::1/128');
 INSERT INTO radusergroup (username, groupname, priority) VALUES ('alice', 'staff', 1);
 ```
 
@@ -133,7 +152,7 @@ A route only installs the path to a network. Whether the user may actually reach
 **External RADIUS server:**
 1. Set `RADIUS_SERVER=<host>` in `.env`.
 2. Remove the `freeradius` service and the `depends_on` entry that points to it.
-3. Register the Docker host's IP as a client on that server with the same `RADIUS_SECRET`.
+3. Register the Docker host's IP as a client on that server with the same `RADIUS_SECRET`. If the server is reached over IPv6, register the host's IPv6 address too.
 
 ## Operations
 
@@ -156,23 +175,28 @@ With the stack running and the sample users and pools in place, run this on the 
 sh tests/e2e.sh
 ```
 
-The script starts throw-away OpenVPN client containers as `alice`, `bob`, `carol` and `dave`. They connect through the host's published port, just like real clients. The script then checks:
+The script starts throw-away OpenVPN client containers as `alice`, `bob`, `carol` and `dave`, on a temporary dual-stack Docker network. They connect through the host's published port, just like real clients. The script then checks:
 
 - **RADIUS:** accept with the right pool, and reject on a wrong password.
-- **Addresses:** alice gets `10.8.1.x` (staff), bob `10.8.2.x` (contractors), carol `10.8.10.x` (admins). dave has no pool and is refused.
-- **Host routing:** the return route for `10.8.0.0/16` is installed.
-- **Client isolation:** everyone reaches the gateway, but no client reaches any other client, and none reaches the RADIUS server or the Docker network.
+- **Addresses:**
+  - alice gets `10.8.1.x` and `2001:db8:8:1:…` (staff);
+  - bob gets `10.8.2.x` and `2001:db8:8:2:…` (contractors);
+  - carol gets `10.8.10.x` (admins, IPv4-only) and is pushed `block-ipv6`;
+  - dave has no pool and is refused.
+- **Host routing:** the return routes for both supernets are installed.
+- **Client isolation, over IPv4 and IPv6:** everyone reaches the gateway, but no client reaches any other client, and none reaches the RADIUS server or the Docker network.
 - **RADIUS routes:**
-  - bob, who is split-tunnel, gets the `Framed-Route` to `10.255.255.1`.
-  - alice, bob and carol can ping it, if that address exists on the host.
-  - tcpdump on the host shows bob's real `10.8.2.x` address, proving there's no NAT.
+  - bob, who is split-tunnel, gets the `Framed-Route` to `10.255.255.1` and the `Framed-IPv6-Route` to `2001:db8:ffff::1`.
+  - The clients can ping those addresses, if they exist on the host.
+  - tcpdump on the host shows bob's real IPv4 and IPv6 addresses, proving there's no NAT.
 - **Disconnect:** bob's lease is released at once, and FreeRADIUS records Accounting-Stop for his session.
+- **IPv6 transport:** bob reconnects to the host's global IPv6 address and gets both addresses again.
 
-It prints PASS, FAIL or SKIP for each check, exits non-zero if any check fails, and removes its containers afterwards. Two environment variables change its defaults:
-- `E2E_REMOTE=<ip>`: connect to an address other than the host's primary IPv4.
-- `E2E_ROUTE_TARGET=<ip>`: test a different route target.
+It prints PASS, FAIL or SKIP for each check, exits non-zero if any check fails, and removes its containers and network afterwards. These environment variables change its defaults:
+- `E2E_REMOTE=<ip>` / `E2E_REMOTE6=<ip6>`: connect to addresses other than the host's primary IPv4 / global IPv6 address.
+- `E2E_ROUTE_TARGET=<ip>` / `E2E_ROUTE_TARGET6=<ip6>`: test different route targets.
 
-FreeRADIUS writes accounting records to `/var/log/freeradius/radacct/172.30.0.10/` in the freeradius container. A client that disappears without saying goodbye (crash, network loss) is released after the server's ping timeout, about 2 minutes.
+FreeRADIUS writes accounting records, including `Framed-IP-Address` and `Framed-IPv6-Address`, to `/var/log/freeradius/radacct/172.30.0.10/` in the freeradius container. A client that disappears without saying goodbye (crash, network loss) is released after the server's ping timeout, about 2 minutes.
 
 ## Notes and limitations
 
@@ -181,6 +205,7 @@ FreeRADIUS writes accounting records to `/var/log/freeradius/radacct/172.30.0.10
 - **Only one session per user by default.** A second login kicks the first. Uncomment `duplicate-cn` in `server.conf` to allow several devices per user.
 - **Restarting the container clears leases,** because every client re-authenticates anyway. Accounting-Stop is not sent for sessions that end that way.
 - **Docker restarts briefly break routing.** While the Docker daemon restarts (e.g. during an update), the host routes are removed and re-added along with it, so VPN traffic pauses for a few seconds. Sessions stay up if `live-restore` is enabled.
-- **The VPN is IPv4 only.** With `redirect_gateway`, add `block-ipv6` to the client profile if clients have IPv6, to prevent leaks.
+- **Every user gets an IPv4 address.** IPv6 is added per pool; IPv6-only pools aren't supported.
+- **Clients with IPv6 disabled in their OS** can't set up the pushed IPv6 address. Give such users an IPv4-only pool, or add `pull-filter ignore "ifconfig-ipv6"` and `pull-filter ignore "route-ipv6"` to their profile.
 - **Protect the CA key.** It is at `data/pki/easyrsa/private/ca.key`. Move it offline after setup.
 - **The image is based on `debian:trixie-slim`,** whatever OS the host runs.

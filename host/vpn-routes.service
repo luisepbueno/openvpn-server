@@ -1,4 +1,4 @@
-# Host routes for the OpenVPN container (routed mode, no NAT).
+# Host routes for the OpenVPN container (routed mode, no NAT; IPv4 and IPv6).
 # Install:
 #   install -m 644 /opt/vpn/host/vpn-routes.service /etc/systemd/system/
 #   systemctl daemon-reload && systemctl enable --now vpn-routes

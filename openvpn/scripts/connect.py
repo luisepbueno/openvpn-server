@@ -33,9 +33,10 @@ def main():
     Steps:
       1. pick up the RADIUS reply that auth.py saved for this ip:port
       2. map its Framed-Pool to a pool (or default_pool), else refuse
-      3. lease a free IP in that pool
-      4. write the client's config to argv[1]: IP, pool routes plus RADIUS
-         Framed-Route values, DNS, session timeout
+      3. lease a free IPv4 address in that pool, plus an IPv6 address if
+         the pool has a cidr6
+      4. write the client's config to argv[1]: addresses, pool routes plus
+         RADIUS Framed-Route / Framed-IPv6-Route values, DNS, session timeout
       5. send Accounting-Start (failures are logged, never fatal)
     """
     env = os.environ
@@ -73,7 +74,8 @@ def main():
         "start": int(time.time()),
     }
     try:
-        ip = vpnlib.allocate(cfg, pool, meta)
+        # ip6 is None for IPv4-only pools.
+        ip, ip6 = vpnlib.allocate(cfg, pool, meta)
     except vpnlib.PoolExhausted as e:
         vpnlib.log(NAME, f"refuse {username!r}: {e}")
         return 1
@@ -84,17 +86,18 @@ def main():
     try:
         with open(out_file, "w") as f:
             lines = vpnlib.build_client_config(
-                cfg, pool, ip, attrs, warn=lambda msg: vpnlib.log(NAME, f"{username!r}: {msg}"))
+                cfg, pool, ip, attrs, warn=lambda msg: vpnlib.log(NAME, f"{username!r}: {msg}"), ip6=ip6)
             f.write("\n".join(lines) + "\n")
     except Exception:
         vpnlib.release(ip)
         raise
 
-    vpnlib.log(NAME, f"{username!r} from {peer} -> pool {pool}, ip {ip}, session {session_id}")
+    vpnlib.log(NAME, f"{username!r} from {peer} -> pool {pool}, ip {ip}"
+                     + (f", ipv6 {ip6}" if ip6 else "") + f", session {session_id}")
 
     try:
         vpnlib.accounting(vpnlib.load_settings(), "Start", username, session_id,
-                          framed_ip=ip, calling_station=peer, class_hex=meta["class"])
+                          framed_ip=ip, framed_ip6=ip6, calling_station=peer, class_hex=meta["class"])
     except Exception as e:  # accounting must never block a login
         vpnlib.log(NAME, f"Accounting-Start failed for {username!r}: {e!r}")
     return 0

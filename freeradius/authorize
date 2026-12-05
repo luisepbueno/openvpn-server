@@ -1,28 +1,35 @@
 # Sample users for testing (FreeRADIUS "files" module).
 # The only contract with the VPN is: an Access-Accept carries Framed-Pool
-# set to one of the pool names in openvpn/pools.json.
+# set to one of the pool names in openvpn/pools.json. The pool supplies the
+# IPv4 address and, if it has a cidr6, an IPv6 address.
 # Optional reply attributes:
-#   Framed-Route     route pushed to the client, one attribute per route
-#                    ("<prefix>/<len> [<gateway> <metric>]"; only the prefix
-#                    is used). Use "+=" to send several.
-#   Session-Timeout  disconnects the session after that many seconds.
-#   Class            echoed back in accounting.
+#   Framed-Route       IPv4 route pushed to the client, one attribute per
+#                      route ("<prefix>/<len> [<gateway> <metric>]"; only the
+#                      prefix is used). Use "+=" to send several.
+#   Framed-IPv6-Route  the same for IPv6; ignored for IPv4-only pools.
+#   Session-Timeout    disconnects the session after that many seconds.
+#   Class              echoed back in accounting.
 #
-# For production, replace this with SQL/LDAP and return Framed-Pool and
-# Framed-Route per group, e.g. via radgroupreply (SQL).
+# For production, replace this with SQL/LDAP and return Framed-Pool and the
+# routes per group, e.g. via radgroupreply (SQL).
 
 alice	Cleartext-Password := "alice-password"
 	Framed-Pool = "staff",
-	Framed-Route += "10.255.255.1/32"
+	Framed-Route += "10.255.255.1/32",
+	Framed-IPv6-Route += "2001:db8:ffff::1/128"
 
 bob	Cleartext-Password := "bob-password"
 	Framed-Pool = "contractors",
 	Framed-Route += "10.255.255.1/32",
+	Framed-IPv6-Route += "2001:db8:ffff::1/128",
 	Session-Timeout = 28800
 
+# admins is an IPv4-only pool: carol gets no IPv6 address, and her IPv6
+# route is skipped (and logged).
 carol	Cleartext-Password := "carol-password"
 	Framed-Pool = "admins",
 	Framed-Route += "10.255.255.1/32",
+	Framed-IPv6-Route += "2001:db8:ffff::1/128",
 	Class = "admins"
 
 # Authenticates but has no pool: refused at connect unless default_pool is set.

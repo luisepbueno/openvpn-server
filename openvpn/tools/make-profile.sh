@@ -13,12 +13,20 @@ if [ ! -f /etc/openvpn/server.conf ] || [ ! -f "$PKI/ca.crt" ] || [ ! -f "$PKI/t
 fi
 HOST=${VPN_PUBLIC_HOST:?set VPN_PUBLIC_HOST in .env}
 PORT=${VPN_PORT:-1194}
+# Optional second remote, e.g. the server's IPv6 address when VPN_PUBLIC_HOST
+# is an IPv4 address. A DNS name with A and AAAA records in VPN_PUBLIC_HOST
+# covers both families on its own.
+HOST6=${VPN_PUBLIC_HOST6:-}
+REMOTE6=""
+[ -n "$HOST6" ] && REMOTE6="remote $HOST6 $PORT"
 
 cat <<EOF
 client
 dev tun
 proto udp
 remote $HOST $PORT
+$REMOTE6
+server-poll-timeout 10
 resolv-retry infinite
 nobind
 persist-key

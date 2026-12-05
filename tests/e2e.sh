@@ -9,25 +9,33 @@
 #
 # It starts throw-away OpenVPN client containers (alice, bob, carol, dave)
 # that connect to the server through the host's published UDP port, checks
-# addresses, client isolation, RADIUS routes, routed (non-NAT) forwarding,
-# disconnect handling and accounting, then removes them.
-#   E2E_REMOTE        address the test clients connect to
-#                     (default: this host's primary IPv4 address)
-#   E2E_ROUTE_TARGET  destination of the sample Framed-Route; pinged when it
-#                     is configured on this host (default 10.255.255.1)
+# IPv4 and IPv6 addresses, client isolation, RADIUS routes, routed (non-NAT)
+# forwarding, disconnect handling, accounting and IPv6 transport, then removes
+# them. The clients run on a throw-away dual-stack Docker network (containers
+# on IPv4-only networks have IPv6 disabled).
+#   E2E_REMOTE         IPv4 address the test clients connect to
+#                      (default: this host's primary IPv4 address)
+#   E2E_REMOTE6        IPv6 address for the IPv6-transport check
+#                      (default: this host's primary global IPv6 address)
+#   E2E_ROUTE_TARGET   destination of the sample Framed-Route; pinged when it
+#                      is configured on this host (default 10.255.255.1)
+#   E2E_ROUTE_TARGET6  the same for Framed-IPv6-Route (default 2001:db8:ffff::1)
 # Exit code 0 = all checks passed.
 set -u
 
 DC="docker compose"
 IMAGE=local/openvpn-radius
 PREFIX=vpn-e2e
-ROUTE_TARGET=${E2E_ROUTE_TARGET:-10.255.255.1}   # sample Framed-Route destination
+NET=vpn-e2e-net
+ROUTE_TARGET=${E2E_ROUTE_TARGET:-10.255.255.1}        # sample Framed-Route destination
+ROUTE_TARGET6=${E2E_ROUTE_TARGET6:-2001:db8:ffff::1}  # sample Framed-IPv6-Route destination
 WORK=$(mktemp -d)
 FAILS=0
 
 # Clean up the client containers and temp files on any exit.
 cleanup() {
     for u in alice bob carol dave; do docker rm -f "$PREFIX-$u" >/dev/null 2>&1; done
+    docker network rm "$NET" >/dev/null 2>&1
     rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -41,11 +49,12 @@ check() {
 # not <command...>: succeed when the command fails (for "must be blocked" checks).
 not() { ! "$@"; }
 
-# ping_from <user> <dst> [iface]: two pings from a test client.
-ping_from() { docker exec "$PREFIX-$1" ping -c2 -W2 ${3:+-I "$3"} "$2"; }
+# ping_from <user> <dst>: two pings from a test client (IPv4 or IPv6 dst).
+ping_from() { docker exec "$PREFIX-$1" ping -c2 -W2 "$2"; }
 
-# vpn_ip <user>: the client's tun0 address (empty while not connected).
+# vpn_ip <user> / vpn_ip6 <user>: the client's tun0 address (empty if none).
 vpn_ip() { docker exec "$PREFIX-$1" ip -4 -o addr show tun0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}'; }
+vpn_ip6() { docker exec "$PREFIX-$1" ip -6 -o addr show dev tun0 scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}'; }
 
 # lease_users: usernames that currently hold a lease on the server.
 lease_users() {
@@ -62,6 +71,22 @@ wait_for() {
 has_lease() { lease_users | grep -qw "$1"; }
 no_lease() { ! has_lease "$1"; }
 in_pool() { vpn_ip "$1" | grep -q "^$2"; }
+in_pool6() { vpn_ip6 "$1" | grep -q "^$2"; }
+
+# start_client <user> <profile>: run a throw-away OpenVPN client container.
+start_client() {
+    docker rm -f "$PREFIX-$1" >/dev/null 2>&1
+    docker run -d --name "$PREFIX-$1" --network "$NET" --cap-add NET_ADMIN --device /dev/net/tun \
+        -v "$WORK:/c:ro" --entrypoint openvpn "$IMAGE" --config "/c/$2" --auth-user-pass "/c/$1.txt" >/dev/null
+}
+
+# tcpdump_src <src> <filter> <user> <dst>: does the host see <src> on br-vpn
+# while <user> pings <dst>? Proves the traffic is routed, not NATed.
+tcpdump_src() {
+    timeout 10 tcpdump -ni br-vpn -c 1 "$2 and src host $1" >"$WORK/tcpdump.txt" 2>/dev/null &
+    pid=$!; sleep 1; ping_from "$3" "$4" >/dev/null 2>&1; wait "$pid" 2>/dev/null
+    grep -q "$1" "$WORK/tcpdump.txt"
+}
 
 # skip <description> <reason>: report a check that could not run here.
 skip() { echo "SKIP  $1 ($2)"; }
@@ -69,31 +94,40 @@ skip() { echo "SKIP  $1 ($2)"; }
 echo "== preconditions"
 $DC ps --status running --services 2>/dev/null | grep -qx openvpn || { echo "openvpn is not running (docker compose up -d)"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx freeradius || { echo "freeradius is not running"; exit 1; }
-SUPERNET=$(sed -n 's/.*"supernet"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' openvpn/pools.json | head -n 1)
+poolval() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" openvpn/pools.json | head -n 1; }
+SUPERNET=$(poolval supernet); SUPERNET6=$(poolval supernet6); GATEWAY6=$(poolval gateway6)
 check "host return route $SUPERNET via br-vpn (host/vpn-routes.sh up)" sh -c "ip route show $SUPERNET | grep -q br-vpn"
+check "host return route $SUPERNET6 via br-vpn" sh -c "ip -6 route show $SUPERNET6 | grep -q br-vpn"
 
 echo "== RADIUS"
 check "alice accepted, pool staff"       sh -c "$DC exec -T openvpn radtest.py alice alice-password | grep -q 'pool: staff'"
 check "wrong password rejected"          not $DC exec -T openvpn radtest.py alice wrong
 
 echo "== connect test clients"
-REMOTE=${E2E_REMOTE:-$(ip -4 route get 1.1.1.1 | awk '{for (i=1;i<=NF;i++) if ($i=="src") print $(i+1)}')}
+srcaddr() { ip "-$1" route get "$2" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") print $(i+1)}'; }
+REMOTE=${E2E_REMOTE:-$(srcaddr 4 1.1.1.1)}
+REMOTE6=${E2E_REMOTE6:-$(srcaddr 6 2606:4700:4700::1111)}
 PORT=$($DC exec -T openvpn sh -c 'echo ${VPN_PORT:-1194}')
-$DC exec -T openvpn make-profile.sh | sed "s/^remote .*/remote $REMOTE $PORT/" > "$WORK/client.ovpn"
+$DC exec -T openvpn make-profile.sh | grep -v '^remote ' > "$WORK/base.ovpn"
+{ echo "remote $REMOTE $PORT"; cat "$WORK/base.ovpn"; } > "$WORK/client.ovpn"
+{ echo "remote $REMOTE6 $PORT"; cat "$WORK/base.ovpn"; } > "$WORK/client6.ovpn"
 for u in alice bob carol dave; do printf '%s\n%s-password\n' "$u" "$u" > "$WORK/$u.txt"; done
 chmod 755 "$WORK"; chmod 644 "$WORK"/*
+docker network rm "$NET" >/dev/null 2>&1
+docker network create --ipv6 --subnet fd00:e2e::/64 "$NET" >/dev/null || { echo "cannot create test network $NET"; exit 1; }
 echo "      clients connect to $REMOTE:$PORT"
-for u in alice bob carol dave; do
-    docker rm -f "$PREFIX-$u" >/dev/null 2>&1
-    docker run -d --name "$PREFIX-$u" --cap-add NET_ADMIN --device /dev/net/tun -v "$WORK:/c:ro" \
-        --entrypoint openvpn "$IMAGE" --config /c/client.ovpn --auth-user-pass "/c/$u.txt" >/dev/null
-done
+for u in alice bob carol dave; do start_client "$u" client.ovpn; done
 for u in alice bob carol; do wait_for 30 in_pool "$u" 10.8. ; done
+wait_for 10 in_pool6 alice 2001:; wait_for 10 in_pool6 bob 2001:
 
 check "alice gets an IP in staff (10.8.1.0/24)"         in_pool alice 10.8.1.
 check "bob gets an IP in contractors (10.8.2.0/24)"     in_pool bob 10.8.2.
 check "carol gets an IP in admins (10.8.10.0/24)"       in_pool carol 10.8.10.
 check "dave (no Framed-Pool) is refused"                wait_for 20 sh -c "docker logs $PREFIX-dave 2>&1 | grep -q AUTH_FAILED"
+check "alice gets an IPv6 in staff (2001:db8:8:1::/64)"      in_pool6 alice 2001:db8:8:1:
+check "bob gets an IPv6 in contractors (2001:db8:8:2::/64)"  in_pool6 bob 2001:db8:8:2:
+check "carol (IPv4-only pool) gets no IPv6"                  not in_pool6 carol 2
+check "carol (IPv4-only full tunnel) is pushed block-ipv6"   sh -c "docker logs $PREFIX-carol 2>&1 | grep -q block-ipv6"
 
 echo "== client isolation"
 A=$(vpn_ip alice); B=$(vpn_ip bob); C=$(vpn_ip carol)
@@ -106,22 +140,37 @@ check "carol -> alice blocked"           not ping_from carol "$A"
 check "carol -> bob blocked"             not ping_from carol "$B"
 check "alice -> RADIUS server blocked"   not ping_from alice 172.30.0.20
 check "alice -> Docker network blocked"  not ping_from alice 172.30.0.1
+A6=$(vpn_ip6 alice); B6=$(vpn_ip6 bob)
+check "alice -> IPv6 gateway $GATEWAY6"  ping_from alice "$GATEWAY6"
+check "bob -> IPv6 gateway $GATEWAY6"    ping_from bob "$GATEWAY6"
+check "alice -> bob blocked (IPv6)"      not ping_from alice "$B6"
+check "bob -> alice blocked (IPv6)"      not ping_from bob "$A6"
+check "alice -> RADIUS server blocked (IPv6)"  not ping_from alice fd00:172:30::20
 
 echo "== RADIUS routes (Framed-Route $ROUTE_TARGET in freeradius/authorize)"
 # bob is split-tunnel, so this route can only come from RADIUS.
 check "bob has a route to $ROUTE_TARGET via tun0" sh -c "docker exec $PREFIX-bob ip route get $ROUTE_TARGET | grep -q 'dev tun0'"
+check "bob has a route to $ROUTE_TARGET6 via tun0" sh -c "docker exec $PREFIX-bob ip -6 route get $ROUTE_TARGET6 | grep -q 'dev tun0'"
 if ip -4 -o addr show | grep -q " $ROUTE_TARGET/"; then
     for u in alice bob carol; do check "$u -> $ROUTE_TARGET (on this host)" ping_from "$u" "$ROUTE_TARGET"; done
     # Routed, not NATed: the host must see bob's VPN address as the source.
     if command -v tcpdump >/dev/null 2>&1; then
-        timeout 10 tcpdump -ni br-vpn -c 1 "icmp and src host $B" >"$WORK/tcpdump.txt" 2>/dev/null &
-        TCPDUMP=$!; sleep 1; ping_from bob "$ROUTE_TARGET" >/dev/null 2>&1; wait "$TCPDUMP" 2>/dev/null
-        check "host sees bob's real address $B (no NAT)" grep -q "$B" "$WORK/tcpdump.txt"
+        check "host sees bob's real address $B (no NAT)" tcpdump_src "$B" icmp bob "$ROUTE_TARGET"
     else
         skip "host sees real client address (no NAT)" "tcpdump not installed"
     fi
 else
     skip "ping $ROUTE_TARGET" "address not configured on this host"
+fi
+if ip -6 -o addr show | grep -q " $ROUTE_TARGET6/"; then
+    for u in alice bob; do check "$u -> $ROUTE_TARGET6 (on this host)" ping_from "$u" "$ROUTE_TARGET6"; done
+    if command -v tcpdump >/dev/null 2>&1; then
+        check "host sees bob's real IPv6 address $B6 (no NAT)" tcpdump_src "$B6" icmp6 bob "$ROUTE_TARGET6"
+    else
+        skip "host sees real client IPv6 address (no NAT)" "tcpdump not installed"
+    fi
+else
+    skip "ping $ROUTE_TARGET6" "address not configured on this host"
 fi
 
 echo "== disconnect and accounting"
@@ -131,6 +180,17 @@ SID=$($DC exec -T openvpn python3 -c "import sys; sys.path.insert(0, '/etc/openv
 docker stop -t 10 "$PREFIX-bob" >/dev/null
 check "bob's lease released on disconnect"  wait_for 15 no_lease bob
 check "Accounting-Stop for bob's session recorded" wait_for 10 sh -c "$DC exec -T freeradius sh -c 'cat /var/log/freeradius/radacct/*/detail-*' | grep -B2 'Acct-Session-Id = \"$SID\"' | grep -q 'Acct-Status-Type = Stop'"
+
+echo "== IPv6 transport"
+if [ -n "$REMOTE6" ]; then
+    echo "      bob reconnects to [$REMOTE6]:$PORT"
+    start_client bob client6.ovpn
+    check "bob connects over IPv6, gets an IPv4 in contractors"  wait_for 30 in_pool bob 10.8.2.
+    check "... and an IPv6 in contractors"                       wait_for 10 in_pool6 bob 2001:db8:8:2:
+    check "... and reaches the IPv6 gateway"                     ping_from bob "$GATEWAY6"
+else
+    skip "IPv6 transport" "this host has no global IPv6 address (set E2E_REMOTE6)"
+fi
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "$FAILS CHECK(S) FAILED"; fi

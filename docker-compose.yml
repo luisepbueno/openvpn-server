@@ -9,6 +9,10 @@ services:
       - /dev/net/tun:/dev/net/tun
     sysctls:
       net.ipv4.ip_forward: "1"
+      # IPv6 in the tunnel: the container routes IPv6 between tun0 and eth0.
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.all.forwarding: "1"
+    # Published on IPv4 and IPv6 (the network below has IPv6 enabled).
     ports:
       - "${VPN_PORT:-1194}:1194/udp"
     environment:
@@ -16,6 +20,7 @@ services:
       RADIUS_SECRET: ${RADIUS_SECRET:?set RADIUS_SECRET in .env}
       NAS_IDENTIFIER: ${NAS_IDENTIFIER:-openvpn}
       VPN_PUBLIC_HOST: ${VPN_PUBLIC_HOST:-}
+      VPN_PUBLIC_HOST6: ${VPN_PUBLIC_HOST6:-}
       VPN_PORT: ${VPN_PORT:-1194}
     # File mounts use create_host_path: false. Otherwise Docker silently creates
     # an empty root-owned *directory* when the source file is missing.
@@ -30,6 +35,7 @@ services:
     networks:
       vpnnet:
         ipv4_address: 172.30.0.10
+        ipv6_address: fd00:172:30::10
     depends_on:
       - freeradius
 
@@ -67,6 +73,7 @@ services:
     networks:
       vpnnet:
         ipv4_address: 172.30.0.20
+        ipv6_address: fd00:172:30::20
     # No published ports: only reachable from the compose network.
 
 networks:
@@ -75,6 +82,10 @@ networks:
     # (host/vpn-routes.sh) can name the interface.
     driver_opts:
       com.docker.network.bridge.name: br-vpn
+    # Dual-stack: IPv6 clients reach the published port, and the host routes
+    # the VPN's IPv6 prefix to fd00:172:30::10 (a ULA, internal only).
+    enable_ipv6: true
     ipam:
       config:
         - subnet: 172.30.0.0/24
+        - subnet: fd00:172:30::/64
