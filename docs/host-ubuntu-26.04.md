@@ -114,11 +114,11 @@ ufw filters IPv6 too (`IPV6=yes` in `/etc/default/ufw`, the default), so these r
 - **Traffic to the host itself** (e.g. a service on a loopback address like `10.255.255.1`) passes ufw's INPUT chain like any other incoming traffic. ICMP echo is allowed by ufw's defaults. Open anything else explicitly:
 
   ```sh
-  sudo ufw allow from 10.8.0.0/16 to 10.255.255.1 port 443 proto tcp
-  sudo ufw allow from 2001:db8:8::/48 to 2001:db8:ffff::1 port 443 proto tcp   # supernet6
+  sudo ufw allow from 10.8.1.0/24 to 10.255.255.1 port 443 proto tcp          # one rule per pool
+  sudo ufw allow from 2001:db8:8:1::/64 to 2001:db8:ffff::1 port 443 proto tcp
   ```
 
-- **SSH:** `ufw limit 22/tcp` lets VPN clients reach SSH on all host addresses. Restrict it if they shouldn't, e.g. `sudo ufw deny from 10.8.0.0/16 to any port 22` and the same for `supernet6`, placed before the limit rule (`ufw insert 1 …`).
+- **SSH:** `ufw limit 22/tcp` lets VPN clients reach SSH on all host addresses. Restrict it if they shouldn't, e.g. `sudo ufw deny from 10.8.1.0/24 to any port 22` for every pool (IPv4 and IPv6), placed before the limit rule (`ufw insert 1 …`).
 
 If the host runs at a cloud provider, apply the same rules in its security group or network firewall. That is, allow SSH from admin networks only and UDP `VPN_PORT` from anywhere.
 
@@ -270,7 +270,7 @@ sudo augenrules --load
 
 - [ ] `sudo ufw status verbose` shows only SSH (limited), the VPN port, and any rules you added for VPN access to host services.
 - [ ] `systemctl is-active vpn-routes` is `active`, and `sh /opt/vpn/host/vpn-routes.sh status` shows the return route (plus the uplink rule if `UPLINK_GATEWAY` is set).
-- [ ] OPNsense has static routes for `10.8.0.0/16` and `supernet6` via this host, and rules per pool subnet (IPv4 and IPv6).
+- [ ] OPNsense has a static route for every pool (`cidr` and `cidr6`) via this host, and rules per pool subnet (IPv4 and IPv6).
 - [ ] `sudo ss -tulpn` shows no unexpected listeners. sshd should be the only one: with `userland-proxy: false`, the VPN port is forwarded by iptables, so no listening process shows up for it.
 - [ ] `docker compose ps` shows no published ports for `freeradius`.
 - [ ] Password SSH login is refused: `ssh -o PubkeyAuthentication=no <host>`.

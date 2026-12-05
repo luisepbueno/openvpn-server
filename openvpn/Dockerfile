@@ -17,8 +17,8 @@ COPY tools/         /usr/local/bin/
 COPY entrypoint.sh  /entrypoint.sh
 
 # Strip CRLF in case the repo was checked out on Windows, then make executable.
-RUN sed -i 's/\r$//' /entrypoint.sh /usr/local/bin/*.sh /etc/openvpn/scripts/*.py /etc/openvpn/server.conf \
- && chmod 755 /entrypoint.sh /usr/local/bin/*.sh /etc/openvpn/scripts/*.py \
+RUN sed -i 's/\r$//' /entrypoint.sh /usr/local/bin/*.sh /etc/openvpn/scripts/*.py /etc/openvpn/scripts/*.sh /etc/openvpn/server.conf \
+ && chmod 755 /entrypoint.sh /usr/local/bin/*.sh /etc/openvpn/scripts/*.py /etc/openvpn/scripts/*.sh \
  && ln -s /etc/openvpn/scripts/radtest.py /usr/local/bin/radtest.py
 
 EXPOSE 1194/udp

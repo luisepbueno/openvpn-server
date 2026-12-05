@@ -7,12 +7,12 @@
 #
 # VPN traffic is routed, not NATed, so the upstream firewall (OPNsense) sees
 # each client's real address. Two pieces of host routing make that work, for
-# IPv4 and (when pools.json has a supernet6) IPv6:
+# every pool in openvpn/pools.json (its "cidr" and, if set, "cidr6"):
 #
-#  1. Return route: the VPN prefix (from openvpn/pools.json) is reachable
-#     via the openvpn container on the Docker bridge "br-vpn". Without it,
-#     replies to VPN clients would follow the host's default route.
-#  2. Optional uplink policy route: traffic *from* the VPN prefix leaves via
+#  1. Return routes: each pool subnet is reachable via the openvpn container
+#     on the Docker bridge "br-vpn". Without them, replies to VPN clients
+#     would follow the host's default route.
+#  2. Optional uplink policy routes: traffic *from* the pool subnets leaves via
 #     UPLINK_GATEWAY / UPLINK_GATEWAY6 (the OPNsense next hop) instead of the
 #     host's default route. Addresses on the host itself (e.g. a loopback
 #     service address) are still delivered locally, because the kernel's
@@ -20,6 +20,10 @@
 #
 # For IPv6 the script also turns on IPv6 forwarding, and warns about
 # interfaces where that would make the kernel ignore router advertisements.
+#
+# "up" first removes all routes via the container and all rules it created,
+# then installs the current set: re-running it after adding or removing a
+# pool leaves no stale routes behind.
 #
 # Settings, read from the project's .env (all optional):
 #   UPLINK_GATEWAY     IPv4 next hop for VPN traffic; unset = host default route
@@ -48,14 +52,15 @@ envval() {
     sed -n "s/^$1=//p" "$DIR/.env" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
 }
 
-# poolval <key>: a top-level string value from pools.json (e.g. "supernet").
-poolval() {
-    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$DIR/openvpn/pools.json" | head -n 1
+# poolnets <cidr|cidr6>: every pool's value of that key in pools.json, one
+# per line. (Only pools have these keys.)
+poolnets() {
+    grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$DIR/openvpn/pools.json" | sed 's/.*"\([^"]*\)"$/\1/'
 }
 
-SUPERNET=$(poolval supernet)
-[ -n "$SUPERNET" ] || { echo "vpn-routes: no supernet in $DIR/openvpn/pools.json" >&2; exit 1; }
-SUPERNET6=$(poolval supernet6)
+POOLS4=$(poolnets cidr)
+[ -n "$POOLS4" ] || { echo "vpn-routes: no pools in $DIR/openvpn/pools.json" >&2; exit 1; }
+POOLS6=$(poolnets cidr6)
 VPN_IP=$(envval VPN_CONTAINER_IP); VPN_IP=${VPN_IP:-172.30.0.10}
 VPN_IP6=$(envval VPN_CONTAINER_IP6); VPN_IP6=${VPN_IP6:-fd00:172:30::10}
 GATEWAY=$(envval UPLINK_GATEWAY)
@@ -75,32 +80,39 @@ wait_for_bridge() {
     done
 }
 
-# remove_rules: delete our policy rules if present (ignore "not found").
-remove_rules() {
-    ip -4 rule del from "$SUPERNET" lookup "$TABLE" priority "$PRIORITY" 2>/dev/null || true
-    [ -z "$SUPERNET6" ] || ip -6 rule del from "$SUPERNET6" lookup "$TABLE" priority "$PRIORITY" 2>/dev/null || true
+# clear_family <4|6> <container ip>: remove everything this script installs
+# for one family: rules at our priority, the uplink table, and the return
+# routes via the container (including those of pools that no longer exist).
+clear_family() {
+    while ip "-$1" rule del priority "$PRIORITY" 2>/dev/null; do :; done
+    ip "-$1" route flush table "$TABLE" 2>/dev/null || true
+    ip "-$1" route show via "$2" dev "$BRIDGE" 2>/dev/null | awk '{print $1}' | while read -r net; do
+        ip "-$1" route del "$net" via "$2" dev "$BRIDGE" 2>/dev/null || true
+    done
 }
 
-# setup_family <4|6> <prefix> <container ip> <gateway> <interface>:
-# return route, plus the policy route when a gateway is configured.
+# setup_family <4|6> <pools> <container ip> <gateway> <interface>:
+# return routes, plus the policy routes when a gateway is configured.
 setup_family() {
-    fam=$1 prefix=$2 via=$3 gw=$4 dev=$5
-    # "onlink": accept the next hop even while the bridge is still link-down
-    # (no containers running yet).
-    ip "-$fam" route replace "$prefix" via "$via" dev "$BRIDGE" onlink
-    echo "vpn-routes: $prefix via $via dev $BRIDGE"
+    fam=$1 pools=$2 via=$3 gw=$4 dev=$5
     if [ -n "$gw" ]; then
         # shellcheck disable=SC2086
         ip "-$fam" route replace default via "$gw" ${dev:+dev "$dev"} table "$TABLE"
-        ip "-$fam" rule add from "$prefix" lookup "$TABLE" priority "$PRIORITY"
-        echo "vpn-routes: traffic from $prefix -> $gw${dev:+ dev $dev} (table $TABLE)"
-    else
-        ip "-$fam" route flush table "$TABLE" 2>/dev/null || true
-        echo "vpn-routes: no IPv$fam uplink gateway set, VPN traffic follows the host's default route"
     fi
+    for prefix in $pools; do
+        # "onlink": accept the next hop even while the bridge is still
+        # link-down (no containers running yet).
+        ip "-$fam" route replace "$prefix" via "$via" dev "$BRIDGE" onlink
+        echo "vpn-routes: $prefix via $via dev $BRIDGE"
+        if [ -n "$gw" ]; then
+            ip "-$fam" rule add from "$prefix" lookup "$TABLE" priority "$PRIORITY"
+            echo "vpn-routes: traffic from $prefix -> $gw${dev:+ dev $dev} (table $TABLE)"
+        fi
+    done
+    [ -n "$gw" ] || echo "vpn-routes: no IPv$fam uplink gateway set, VPN traffic follows the host's default route"
 }
 
-# enable_ipv6_forwarding: needed to route the VPN's IPv6 prefix. With
+# enable_ipv6_forwarding: needed to route the VPN's IPv6 prefixes. With
 # forwarding on, the kernel ignores router advertisements on interfaces
 # with accept_ra=1, which can silently drop a SLAAC default route later.
 # (systemd-networkd handles RAs itself and sets accept_ra=0: not affected.)
@@ -122,30 +134,25 @@ enable_ipv6_forwarding() {
 case "${1:-}" in
 up)
     wait_for_bridge
-    remove_rules
-    setup_family 4 "$SUPERNET" "$VPN_IP" "$GATEWAY" "$UPLINK_DEV"
-    if [ -n "$SUPERNET6" ]; then
+    clear_family 4 "$VPN_IP"
+    setup_family 4 "$POOLS4" "$VPN_IP" "$GATEWAY" "$UPLINK_DEV"
+    clear_family 6 "$VPN_IP6"
+    if [ -n "$POOLS6" ]; then
         enable_ipv6_forwarding
-        setup_family 6 "$SUPERNET6" "$VPN_IP6" "$GATEWAY6" "$UPLINK_DEV6"
+        setup_family 6 "$POOLS6" "$VPN_IP6" "$GATEWAY6" "$UPLINK_DEV6"
     fi
     ;;
 down)
-    remove_rules
-    ip -4 route flush table "$TABLE" 2>/dev/null || true
-    ip -4 route del "$SUPERNET" via "$VPN_IP" dev "$BRIDGE" 2>/dev/null || true
-    if [ -n "$SUPERNET6" ]; then
-        ip -6 route flush table "$TABLE" 2>/dev/null || true
-        ip -6 route del "$SUPERNET6" via "$VPN_IP6" dev "$BRIDGE" 2>/dev/null || true
-    fi
+    clear_family 4 "$VPN_IP"
+    clear_family 6 "$VPN_IP6"
     echo "vpn-routes: removed"
     ;;
 status)
     for fam in 4 6; do
-        if [ "$fam" = 4 ]; then prefix=$SUPERNET; else prefix=$SUPERNET6; fi
-        [ -n "$prefix" ] || { echo "IPv6: not configured (no supernet6)"; continue; }
-        echo "IPv$fam return route:"; ip "-$fam" route show "$prefix" || true
-        echo "IPv$fam policy rule:";  ip "-$fam" rule show | grep -F "from $prefix" || echo "  (none)"
-        echo "IPv$fam table $TABLE:"; ip "-$fam" route show table "$TABLE" 2>/dev/null || echo "  (empty)"
+        if [ "$fam" = 4 ]; then via=$VPN_IP; else via=$VPN_IP6; fi
+        echo "IPv$fam return routes (via $via):"; ip "-$fam" route show via "$via" dev "$BRIDGE" 2>/dev/null || true
+        echo "IPv$fam policy rules:"; ip "-$fam" rule show priority "$PRIORITY" 2>/dev/null || true
+        echo "IPv$fam table $TABLE:"; ip "-$fam" route show table "$TABLE" 2>/dev/null || true
     done
     echo "IPv6 forwarding: $(cat /proc/sys/net/ipv6/conf/all/forwarding)"
     ;;

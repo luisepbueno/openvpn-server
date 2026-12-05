@@ -5,8 +5,8 @@
 
 Division of labour: traffic *policy* (who may reach what) belongs to the
 upstream firewall (OPNsense). VPN traffic is routed without NAT so that
-firewall sees each client's real address (10.8.x.x, and the IPv6 pool
-address when IPv6 is configured) and can filter per group. This container
+firewall sees each client's real address (from its pool's subnet, IPv4 and,
+if the pool has one, IPv6) and can filter per group. This container
 only enforces what the upstream firewall cannot see or must not be trusted
 with, for IPv4 and IPv6 alike:
 
@@ -41,10 +41,11 @@ def build_ruleset(cfg, deny=()):
     """Return the complete nftables ruleset (as text) for a loaded pools config.
 
     cfg is the result of vpnlib.load_pools(); deny is a list of IPv4 and/or
-    IPv6 CIDRs that VPN clients may never reach. Rules are written per
-    address family ("ip" matches IPv4, "ip6" IPv6); the IPv6 ones only
-    appear when the config has a supernet6. Rule order in the forward chain
-    matters (first match wins):
+    IPv6 CIDRs that VPN clients may never reach. "VPN addresses" below is the
+    set of all pool subnets of a family (pools are independent subnets, there
+    is no common supernet). Rules are written per address family ("ip"
+    matches IPv4, "ip6" IPv6); the IPv6 ones only appear when some pool has
+    a cidr6. Rule order in the forward chain matters (first match wins):
 
       1. return traffic of already-allowed connections
       2. client -> client, directly through tun0                    drop
@@ -64,24 +65,34 @@ def build_ruleset(cfg, deny=()):
     The script starts with "table ... / delete table ..." so loading it twice
     replaces the old ruleset instead of failing or duplicating rules.
     """
-    # (nft address keyword, VPN prefix, denied networks) per family in use.
-    families = [("ip", cfg["supernet"], [d for d in deny if ipaddress.ip_network(d).version == 4])]
-    if cfg["supernet6"] is not None:
-        families.append(("ip6", cfg["supernet6"], [d for d in deny if ipaddress.ip_network(d).version == 6]))
+    # (nft address keyword, "{ pool, pool }" set, denied networks) per family in use.
+    families = []
+    for fam, version in (("ip", 4), ("ip6", 6)):
+        nets = vpnlib.pool_networks(cfg, version)
+        if not nets:
+            continue
+        denied = [d for d in deny if ipaddress.ip_network(d).version == version]
+        # A pool inside a protected network (e.g. the Docker network) could
+        # never work and would undermine the deny rules: refuse to start.
+        for d in denied:
+            for net in nets:
+                if net.overlaps(ipaddress.ip_network(d)):
+                    raise vpnlib.ConfigError(f"pool {net} overlaps the protected network {d}")
+        families.append((fam, _set([str(n) for n in nets]), denied))
 
     fwd = [
         "ct state established,related accept",
         "ct state invalid drop",
         f'iifname "{TUN}" oifname "{TUN}" drop  # client isolation',
     ]
-    for fam, supernet, _ in families:
-        fwd.append(f'iifname != "{TUN}" oifname "{TUN}" {fam} saddr {supernet} drop  # client isolation (hairpin)')
+    for fam, vpn, _ in families:
+        fwd.append(f'iifname != "{TUN}" oifname "{TUN}" {fam} saddr {vpn} drop  # client isolation (hairpin)')
     for fam, _, denied in families:
         if denied:  # an empty set "{ }" is a syntax error in nft
             fwd.append(f'iifname "{TUN}" {fam} daddr {_set(denied)} drop  # protected networks')
             fwd.append(f'oifname "{TUN}" {fam} saddr {_set(denied)} drop  # protected networks')
-    for fam, supernet, _ in families:
-        fwd.append(f'iifname "{TUN}" {fam} saddr {supernet} accept  # to the upstream firewall')
+    for fam, vpn, _ in families:
+        fwd.append(f'iifname "{TUN}" {fam} saddr {vpn} accept  # to the upstream firewall')
     fwd.append(f'iifname != "{TUN}" oifname "{TUN}" accept  # from the upstream firewall')
 
     out = ["table inet vpn", "delete table inet vpn", "table inet vpn {",
@@ -99,7 +110,10 @@ def main():
     args = ap.parse_args()
     # Normalise (e.g. "172.30.0.20" -> "172.30.0.20/32") and reject garbage early.
     deny = [str(ipaddress.ip_network(d, strict=False)) for d in args.deny]
-    sys.stdout.write(build_ruleset(vpnlib.load_pools(), deny))
+    try:
+        sys.stdout.write(build_ruleset(vpnlib.load_pools(), deny))
+    except vpnlib.ConfigError as e:
+        sys.exit(f"nft-gen: config error: {e}")
 
 
 if __name__ == "__main__":

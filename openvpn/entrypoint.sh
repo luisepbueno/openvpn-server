@@ -38,7 +38,9 @@ nft -f "$RUN/ruleset.nft"
 chown -R nobody:nogroup "$RUN"
 chmod 700 "$RUN"
 
-# "<gw> <netmask> [<gw6>/<len> <remote6> [<supernet6>]]" from pools.json
+# "<gw> <netmask> [<gw6>/<len> <remote6>]" of the first (IPv6) pool: OpenVPN
+# needs one address per family to bring up tun0. Every other pool gateway is
+# added by the --up script tun-up.sh (server.conf).
 set -- $(python3 "$SCRIPTS/vpnlib.py" server-args)
 GATEWAY=$1
 NETMASK=$2
@@ -47,14 +49,14 @@ if [ $# -ge 4 ]; then
     # IPv6 in the tunnel needs IPv6 enabled and forwarding on in this
     # container (compose sets both through sysctls).
     if [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)" != "1" ]; then
-        echo "entrypoint: supernet6 is set but IPv6 forwarding is off in the container" >&2
+        echo "entrypoint: a pool has a cidr6 but IPv6 forwarding is off in the container" >&2
         exit 1
     fi
     IPV6_ARGS="--ifconfig-ipv6 $3 $4"
-    # tun0 can carry at most a /64 on-link; route the rest of supernet6.
-    [ $# -lt 5 ] || IPV6_ARGS="$IPV6_ARGS --route-ipv6 $5"
 fi
-echo "entrypoint: tun0 $GATEWAY/$NETMASK${3:+ and $3}, RADIUS ${RADIUS_SERVER:-freeradius} ($(echo $RADIUS_IPS)), blocked for clients:${DENY:- nothing}"
+echo "entrypoint: tun0 gateways: $(python3 "$SCRIPTS/vpnlib.py" tun-addrs | awk '{print $2}' | tr '\n' ' ')"
+echo "entrypoint: RADIUS ${RADIUS_SERVER:-freeradius} ($(echo $RADIUS_IPS)), blocked for clients:${DENY:- nothing}"
 
+# No global route-gateway: connect.py pushes each client its own pool gateway.
 # shellcheck disable=SC2086
-exec openvpn --config /etc/openvpn/server.conf     --ifconfig "$GATEWAY" "$NETMASK"     --push "route-gateway $GATEWAY"     $IPV6_ARGS
+exec openvpn --config /etc/openvpn/server.conf --ifconfig "$GATEWAY" "$NETMASK" $IPV6_ARGS

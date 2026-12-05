@@ -100,6 +100,17 @@ no_lease() { ! has_lease "$1"; }
 in_pool() { vpn_ip "$1" | grep -q "^$2"; }
 in_pool6() { vpn_ip6 "$1" | grep -q "^$2"; }
 
+# tun_matches <user> <4|6> <regex>: the client's tun0 "address/len" matches.
+tun_matches() {
+    docker exec "$PREFIX-$1" ip "-$2" -o addr show dev tun0 scope global 2>/dev/null | awk '{print $4}' | grep -q "$3"
+}
+
+# Sample pools (openvpn/pools.json): every pool has its own subnet and
+# gateway; contractors is deliberately outside 10.8.0.0/16.
+STAFF_GW=10.8.1.1;       STAFF_GW6=2001:db8:8:1::1
+CONTRACTORS_GW=10.20.2.1; CONTRACTORS_GW6=2001:db8:20:2::1
+ADMINS_GW=10.8.10.1
+
 # start_client <user> <profile>: run a throw-away OpenVPN client container.
 start_client() {
     docker rm -f "$PREFIX-$1" >/dev/null 2>&1
@@ -128,9 +139,13 @@ poolval_list() {
     sed -n "s/^  \"$1\"[[:space:]]*:[[:space:]]*\[\(.*\)\].*/\1/p" openvpn/pools.json | tr -d ' "' | tr ',' '\n' |
         if [ "$2" = 6 ]; then grep ':'; else grep -v ':'; fi | head -n 1
 }
-SUPERNET=$(poolval supernet); SUPERNET6=$(poolval supernet6); GATEWAY6=$(poolval gateway6)
-check "host return route $SUPERNET via br-vpn (host/vpn-routes.sh up)" sh -c "ip route show $SUPERNET | grep -q br-vpn"
-check "host return route $SUPERNET6 via br-vpn" sh -c "ip -6 route show $SUPERNET6 | grep -q br-vpn"
+# Every pool's cidr / cidr6 needs its own return route (host/vpn-routes.sh up).
+for net in $(grep -o '"cidr"[[:space:]]*:[[:space:]]*"[^"]*"' openvpn/pools.json | sed 's/.*"\([^"]*\)"$/\1/'); do
+    check "host return route $net via br-vpn" sh -c "ip -4 route show $net | grep -q br-vpn"
+done
+for net in $(grep -o '"cidr6"[[:space:]]*:[[:space:]]*"[^"]*"' openvpn/pools.json | sed 's/.*"\([^"]*\)"$/\1/'); do
+    check "host return route $net via br-vpn" sh -c "ip -6 route show $net | grep -q br-vpn"
+done
 
 echo "== RADIUS (users and groups from MySQL)"
 check "vpn_users: alice in group staff, pool staff"  user_row alice "$(printf 'staff	staff')"
@@ -155,16 +170,21 @@ docker network rm "$NET" >/dev/null 2>&1
 docker network create --ipv6 --subnet fd00:e2e::/64 "$NET" >/dev/null || { echo "cannot create test network $NET"; exit 1; }
 echo "      clients connect to $REMOTE:$PORT"
 for u in alice bob carol dave; do start_client "$u" client.ovpn; done
-for u in alice bob carol; do wait_for 30 in_pool "$u" 10.8. ; done
+wait_for 30 in_pool alice 10.8.1.; wait_for 30 in_pool bob 10.20.2.; wait_for 30 in_pool carol 10.8.10.
 wait_for 10 in_pool6 alice 2001:; wait_for 10 in_pool6 bob 2001:
 
 check "alice gets an IP in staff (10.8.1.0/24)"         in_pool alice 10.8.1.
-check "bob gets an IP in contractors (10.8.2.0/24)"     in_pool bob 10.8.2.
+check "bob gets an IP in contractors (10.20.2.0/24)"    in_pool bob 10.20.2.
 check "carol gets an IP in admins (10.8.10.0/24)"       in_pool carol 10.8.10.
 check "dave (no Framed-Pool) is refused"                wait_for 20 sh -c "docker logs $PREFIX-dave 2>&1 | grep -q AUTH_FAILED"
 check "alice gets an IPv6 in staff (2001:db8:8:1::/64)"      in_pool6 alice 2001:db8:8:1:
-check "bob gets an IPv6 in contractors (2001:db8:8:2::/64)"  in_pool6 bob 2001:db8:8:2:
+check "bob gets an IPv6 in contractors (2001:db8:20:2::/64)" in_pool6 bob 2001:db8:20:2:
 check "carol (IPv4-only pool) gets no IPv6"                  not in_pool6 carol 2
+check "alice's tun0 is a /24 (her pool), not a supernet"      tun_matches alice 4 '^10\.8\.1\.[0-9]*/24$'
+check "bob's tun0 is a /24 in his own range"                  tun_matches bob 4 '^10\.20\.2\.[0-9]*/24$'
+check "bob's IPv6 is a /64 of his pool"                       tun_matches bob 6 '^2001:db8:20:2:.*/64$' 
+check "alice is pushed her pool's gateway $STAFF_GW"          sh -c "docker logs $PREFIX-alice 2>&1 | grep PUSH_REPLY | grep -q 'route-gateway $STAFF_GW,'"
+check "bob is pushed his pool's gateway $CONTRACTORS_GW"      sh -c "docker logs $PREFIX-bob 2>&1 | grep PUSH_REPLY | grep -q 'route-gateway $CONTRACTORS_GW,'"
 
 echo "== split tunnel, resolvers and domain (top-level dns/domain in pools.json)"
 DNS4=$(poolval_list dns 4); DNS6=$(poolval_list dns 6); DOMAIN=$(poolval domain)
@@ -179,8 +199,9 @@ check "carol (IPv4-only pool): resolver $DNS4 but no IPv6 resolver" sh -c "docke
 
 echo "== client isolation"
 A=$(vpn_ip alice); B=$(vpn_ip bob); C=$(vpn_ip carol)
-check "alice -> gateway"                 ping_from alice 10.8.0.1
-check "bob -> gateway"                   ping_from bob 10.8.0.1
+check "alice -> her gateway $STAFF_GW"        ping_from alice "$STAFF_GW"
+check "bob -> his gateway $CONTRACTORS_GW"     ping_from bob "$CONTRACTORS_GW"
+check "carol -> her gateway $ADMINS_GW"        ping_from carol "$ADMINS_GW"
 check "alice -> bob blocked"             not ping_from alice "$B"
 check "bob -> alice blocked"             not ping_from bob "$A"
 check "alice -> carol blocked"           not ping_from alice "$C"
@@ -189,8 +210,8 @@ check "carol -> bob blocked"             not ping_from carol "$B"
 check "alice -> RADIUS server blocked"   not ping_tunnel alice 172.30.0.20
 check "alice -> Docker network blocked"  not ping_tunnel alice 172.30.0.1
 A6=$(vpn_ip6 alice); B6=$(vpn_ip6 bob)
-check "alice -> IPv6 gateway $GATEWAY6"  ping_from alice "$GATEWAY6"
-check "bob -> IPv6 gateway $GATEWAY6"    ping_from bob "$GATEWAY6"
+check "alice -> her IPv6 gateway $STAFF_GW6"    ping_from alice "$STAFF_GW6"
+check "bob -> his IPv6 gateway $CONTRACTORS_GW6" ping_from bob "$CONTRACTORS_GW6"
 check "alice -> bob blocked (IPv6)"      not ping_from alice "$B6"
 check "bob -> alice blocked (IPv6)"      not ping_from bob "$A6"
 check "alice -> RADIUS server blocked (IPv6)"  not ping_tunnel alice fd00:172:30::20
@@ -235,9 +256,9 @@ echo "== IPv6 transport"
 if [ -n "$REMOTE6" ]; then
     echo "      bob reconnects to [$REMOTE6]:$PORT"
     start_client bob client6.ovpn
-    check "bob connects over IPv6, gets an IPv4 in contractors"  wait_for 30 in_pool bob 10.8.2.
-    check "... and an IPv6 in contractors"                       wait_for 10 in_pool6 bob 2001:db8:8:2:
-    check "... and reaches the IPv6 gateway"                     ping_from bob "$GATEWAY6"
+    check "bob connects over IPv6, gets an IPv4 in contractors"  wait_for 30 in_pool bob 10.20.2.
+    check "... and an IPv6 in contractors"                       wait_for 10 in_pool6 bob 2001:db8:20:2:
+    check "... and reaches his IPv6 gateway"                     ping_from bob "$CONTRACTORS_GW6"
 else
     skip "IPv6 transport" "this host has no global IPv6 address (set E2E_REMOTE6)"
 fi
