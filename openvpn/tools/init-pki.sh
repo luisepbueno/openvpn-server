@@ -1,7 +1,8 @@
 #!/bin/sh
 # Create the CA, the server certificate and the tls-crypt key in /etc/openvpn/pki
 # (bind-mounted to ./data/pki). Run once:
-#   docker compose run --rm --no-deps --entrypoint init-pki.sh openvpn
+#   docker compose run --rm pki init-pki.sh
+# (the "pki" service: the tools image, which has easy-rsa; the server image has not).
 # Use --force to throw away an existing PKI (all client profiles must be re-issued).
 set -eu
 
@@ -16,8 +17,8 @@ EASYRSA=/usr/share/easy-rsa/easyrsa
 
 # This script runs inside the openvpn container, not on the host.
 if [ ! -x "$EASYRSA" ] || [ ! -d "$OUT" ]; then
-    echo "init-pki.sh must run inside the openvpn container. From the project directory:" >&2
-    echo "  docker compose build && docker compose run --rm --no-deps --entrypoint init-pki.sh openvpn" >&2
+    echo "init-pki.sh must run in the pki tools container. From the project directory:" >&2
+    echo "  docker compose run --rm pki init-pki.sh" >&2
     exit 1
 fi
 

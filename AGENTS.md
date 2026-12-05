@@ -86,7 +86,7 @@ docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
 
 ## Operational pitfalls (learned on a real deployment)
 
-- **`docker compose run` for the `openvpn` service fails while the stack is up** (`Address already in use`), because the service has a fixed IP. Use `docker compose exec` once it is running. `run --no-deps` is only for `init-pki.sh`, before the first `up`.
+- **`docker compose run` for the `openvpn` service fails while the stack is up** (`Address already in use`), because the service has a fixed IP. Use `docker compose exec` once it is running. `init-pki.sh` runs in the separate `pki` service (`docker compose run --rm pki init-pki.sh`), which uses the `tools` image.
 - **Use `exec -T` when redirecting output** (e.g. `make-profile.sh > client.ovpn`). Otherwise Docker allocates a TTY and the output gets CRLF line endings.
 - **Single-file bind mounts use `create_host_path: false`.** Without it, a missing source file makes Docker create an empty root-owned directory, which then breaks FreeRADIUS and OpenVPN in confusing ways. Keep that setting on any new file mount.
 - **FreeRADIUS reads its mounted files as `freerad`**, so they must be world-readable (644) on the host. That includes `freeradius/sql`.
@@ -103,6 +103,12 @@ docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
 - **The FreeRADIUS 3.2 image's stock `radippool` is IPv4-only (`varchar(15)`) and keyed by `NAS-IP-Address` / `NAS-Port`,** which the hooks don't send. That's why the project has its own `vpn_ippool` table and queries.
 - **In unlang, `reject` inside `post-auth` turns the reply into an Access-Reject.** The site uses that for users without a pool and for full pools.
 - **Clients without `explicit-exit-notify` keep their lease** until the server's ping timeout (about 120 s). The generated profile includes it.
+
+## Container hardening (keep it)
+
+- The `openvpn` service runs `read_only` (tmpfs `/run`, `/tmp`), with `no-new-privileges` and `cap_drop: ALL` plus `NET_ADMIN`, `SETUID`, `SETGID`, `CHOWN`, `DAC_OVERRIDE`, `KILL`. Anything new that writes files must write under `/run`, `/tmp` or a mount. Anything that needs another capability must say why in the compose comment.
+- `data/pki` is mounted read-only into `openvpn`. Only the `pki` service (profile `tools`) writes it.
+- The server image (Dockerfile target `server`) has no easy-rsa, openssl or ping. Tools go into the `tools` target, never the server.
 
 ## Conventions
 

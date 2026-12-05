@@ -1,13 +1,17 @@
-FROM debian:trixie-slim
+# Two images from one file:
+#   server  the VPN server (compose service "openvpn"): only what it runs.
+#   tools   server + easy-rsa, openssl and ping: for init-pki.sh (compose
+#           service "pki") and the test clients of tests/e2e.sh. Keeping
+#           these out of the server image leaves less to attack in it.
+FROM debian:trixie-slim AS server
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    # The root filesystem is read-only at runtime (compose read_only).
+    PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-        openvpn easy-rsa openssl python3 nftables iproute2 iputils-ping ca-certificates \
-        python3-pymysql python3-cryptography \
- && (apt-get install -y --no-install-recommends python3-pyrad \
-     || (apt-get install -y --no-install-recommends python3-pip \
-         && pip3 install --no-cache-dir --break-system-packages pyrad)) \
+        openvpn python3 nftables iproute2 ca-certificates \
+        python3-pyrad python3-pymysql python3-cryptography \
  && rm -rf /var/lib/apt/lists/*
 
 COPY server.conf    /etc/openvpn/server.conf
@@ -25,3 +29,15 @@ RUN sed -i 's/\r$//' /entrypoint.sh /usr/local/bin/*.sh /etc/openvpn/scripts/*.p
 
 EXPOSE 1194/udp
 ENTRYPOINT ["/entrypoint.sh"]
+
+
+FROM server AS tools
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends easy-rsa openssl iputils-ping \
+ && rm -rf /var/lib/apt/lists/*
+ENTRYPOINT []
+CMD ["sh"]
+
+
+# Default target (plain "docker build"): the server.
+FROM server

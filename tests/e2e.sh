@@ -29,7 +29,7 @@
 set -u
 
 DC="docker compose"
-IMAGE=local/openvpn-radius
+IMAGE=local/openvpn-tools   # the server image plus ping (Dockerfile target "tools")
 PREFIX=vpn-e2e
 NET=vpn-e2e-net
 ROUTE_TARGET=${E2E_ROUTE_TARGET:-10.255.255.1}        # sample Framed-Route destination
@@ -177,6 +177,8 @@ tcpdump_src() {
 skip() { echo "SKIP  $1 ($2)"; }
 
 echo "== preconditions"
+# The test clients run from the tools image (the server image has no ping).
+$DC --profile tools build pki >/dev/null 2>&1 || { echo "cannot build the tools image (docker compose --profile tools build pki)"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx openvpn || { echo "openvpn is not running (docker compose up -d)"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx freeradius || { echo "freeradius is not running"; exit 1; }
 $DC ps --status running --services 2>/dev/null | grep -qx mysql || { echo "the bundled mysql is not running (COMPOSE_PROFILES=mysql)"; exit 1; }

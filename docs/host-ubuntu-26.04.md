@@ -59,7 +59,7 @@ chmod 644 freeradius/* mysql/init/*      # see note below
 (umask 077; cp .env.example .env)         # then set RADIUS_SECRET, SQL_PASSWORD, SQL_ROOT_PASSWORD, SQL_OPENVPN_PASSWORD
                                           # (openssl rand -hex 32 each) and VPN_PUBLIC_HOST
 docker compose build
-docker compose run --rm --no-deps --entrypoint init-pki.sh openvpn   # creates data/pki
+docker compose run --rm pki init-pki.sh   # creates data/pki
 chmod 700 data/pki
 docker compose up -d
 install -m 644 host/vpn-routes.service /etc/systemd/system/          # host routes for the VPN subnets
@@ -91,7 +91,7 @@ If the transfer interface is configured with netplan, give it its address only, 
 Notes:
 - **Copy every file before the first `docker compose up`.** Compose refuses to start when a mounted config file is missing. Older versions of this project instead let Docker create an empty root-owned *directory* in its place. If `freeradius/sql` or another config path is a directory, delete it and copy the real file.
 - **FreeRADIUS reads `clients.conf` and `sql` as its own user (`freerad`), and MySQL reads `mysql/init/` as `mysql`.** Files copied from Windows or with a restrictive umask can end up as `600` or `770`, and FreeRADIUS or MySQL then fails with "Permission denied". Keep them at `644`. They contain only `$ENV{}` references, no secrets.
-- **The scripts in `openvpn/tools/` run inside the container,** through `docker compose run`/`exec`. Running them directly on the host (`./openvpn/tools/init-pki.sh`) fails, because easy-rsa isn't installed there.
+- **The scripts in `openvpn/tools/` run inside containers:** `init-pki.sh` in the `pki` tools container (`docker compose run --rm pki init-pki.sh`), `make-profile.sh` in the running `openvpn` container (`docker compose exec`). Running them directly on the host fails, because easy-rsa isn't installed there, and neither is it in the server image.
 
 ## 4. Firewall (ufw)
 

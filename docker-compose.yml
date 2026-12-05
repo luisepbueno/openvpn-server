@@ -1,13 +1,37 @@
 services:
   openvpn:
-    build: ./openvpn
+    build:
+      context: ./openvpn
+      target: server
     image: local/openvpn-radius
     restart: unless-stopped
     # tini as PID 1: it reaps the hooks' detached RADIUS workers (deferred
     # auth, accounting), which OpenVPN, as PID 1, would leave as zombies.
     init: true
+    # Hardening: if OpenVPN were ever exploited, the attacker would find a
+    # read-only filesystem, no setuid escalation and only these capabilities.
+    # OpenVPN drops to nobody after start-up; the root parts (entrypoint,
+    # tun-up.sh, docker compose exec) need:
+    #   NET_ADMIN       tun0, addresses, routes, nftables
+    #   SETUID, SETGID  OpenVPN's switch to nobody:nogroup
+    #   CHOWN           entrypoint hands /run/openvpn to nobody
+    #   DAC_OVERRIDE    root reads/writes nobody's 0700 /run/openvpn
+    #   KILL            tini (root) forwards docker stop to OpenVPN (nobody)
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
+      - SETUID
+      - SETGID
+      - CHOWN
+      - DAC_OVERRIDE
+      - KILL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
     devices:
       - /dev/net/tun:/dev/net/tun
     sysctls:
@@ -36,7 +60,9 @@ services:
     # File mounts use create_host_path: false. Otherwise Docker silently creates
     # an empty root-owned *directory* when the source file is missing.
     volumes:
-      - ./data/pki:/etc/openvpn/pki
+      # Read-only: the server only reads its certificate and keys; the "pki"
+      # service below creates them.
+      - ./data/pki:/etc/openvpn/pki:ro
       # Snapshot of the pool tables, written at startup; the host's
       # vpn-routes.sh reads it from data/vpn/pools.json.
       - ./data/vpn:/var/lib/vpn
@@ -159,6 +185,20 @@ services:
     # No published ports: only FreeRADIUS, OpenVPN (and admins via "docker
     # compose exec mysql mysql ...") reach it. VPN clients are blocked from the whole
     # Docker network by the openvpn container's firewall.
+
+  # One-off tools, never started by "up": the server image plus easy-rsa,
+  # openssl and ping (Dockerfile target "tools"). Creates the PKI:
+  #   docker compose run --rm pki init-pki.sh
+  # tests/e2e.sh also uses this image for its test clients.
+  pki:
+    build:
+      context: ./openvpn
+      target: tools
+    image: local/openvpn-tools
+    profiles: ["tools"]
+    network_mode: none
+    volumes:
+      - ./data/pki:/etc/openvpn/pki
 
 networks:
   vpnnet:

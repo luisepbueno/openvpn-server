@@ -7,7 +7,7 @@ RUN=/run/openvpn
 
 for f in ca.crt server.crt server.key tls-crypt.key; do
     if [ ! -f "$PKI/$f" ]; then
-        echo "entrypoint: missing $PKI/$f - run: docker compose run --rm --no-deps --entrypoint init-pki.sh openvpn" >&2
+        echo "entrypoint: missing $PKI/$f - run: docker compose run --rm pki init-pki.sh" >&2
         exit 1
     fi
 done
@@ -42,8 +42,10 @@ for net in $PROTECTED; do DENY="$DENY --deny $net"; done
 python3 "$SCRIPTS/nft-gen.py" $DENY > "$RUN/ruleset.nft"
 nft -f "$RUN/ruleset.nft"
 
-chown -R nobody:nogroup "$RUN"
+# chmod before chown: changing the mode of a file you don't own needs
+# CAP_FOWNER, which the container doesn't have (docker-compose.yml).
 chmod 700 "$RUN"
+chown -R nobody:nogroup "$RUN"
 
 # "<gw> <netmask> [<gw6>/<len> <remote6>]" of the first (IPv6) pool: OpenVPN
 # needs one address per family to bring up tun0. Every other pool gateway is

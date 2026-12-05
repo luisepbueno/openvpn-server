@@ -93,7 +93,7 @@ VPN clients keep their pool addresses all the way to the upstream firewall. Thre
 cp .env.example .env               # set RADIUS_SECRET, SQL_PASSWORD, SQL_ROOT_PASSWORD, SQL_OPENVPN_PASSWORD (openssl rand -hex 32),
                                    # VPN_PUBLIC_HOST (and VPN_PUBLIC_HOST6); SQL_SAMPLE_DATA=true for testing
 docker compose build
-docker compose run --rm --no-deps --entrypoint init-pki.sh openvpn   # once, before "up"
+docker compose run --rm pki init-pki.sh   # once, before "up" (builds the tools image)
 docker compose up -d               # the first start of mysql loads mysql/init/ (watch: docker compose logs mysql)
 docker compose logs -f openvpn
 docker compose exec -T openvpn make-profile.sh > client.ovpn
@@ -361,6 +361,8 @@ It prints PASS, FAIL or SKIP for each check, exits non-zero if any check fails, 
 A client that disappears without saying goodbye (crash, network loss) is released after the server's ping timeout, about 2 minutes.
 
 ## Notes and limitations
+
+- **The server container is locked down.** It runs with a read-only root filesystem (only `/run` and `/tmp` are writable, in memory), `no-new-privileges`, and every Linux capability dropped except the six it needs (listed in `docker-compose.yml`). Its PKI mount is read-only. The server image holds only what the server runs: easy-rsa, openssl and ping live in a separate `tools` image (compose service `pki`, Dockerfile target `tools`), used by `init-pki.sh` and the e2e test clients. OpenVPN comes from Debian's package, so security fixes arrive with `docker compose build --pull`; compression is refused (`allow-compression no`).
 
 - **Authentication is deferred, so a slow RADIUS server stalls no tunnel.** OpenVPN is single-threaded and forwards no traffic while a hook script runs. `auth.py` therefore only checks the input, starts a background process and exits (code 2). That process asks RADIUS, which takes at most `RADIUS_TIMEOUT` × (`RADIUS_RETRIES` + 1), so 9 s by default, and then writes the decision into OpenVPN's `auth_control_file`. Accounting (Start and Stop) is sent from background processes too. A login that gets no decision fails after `hand-window` (60 s). The compose file runs the container with `init: true`, so these background processes are reaped when they end.
 - **A login that times out can leave an address leased.** If FreeRADIUS answers only after the hook gave up (e.g. it was stuck and then caught up on queued requests), it still assigns the addresses, and nobody uses them. They are freed when the lease expires (2 hours) or when openvpn restarts.
