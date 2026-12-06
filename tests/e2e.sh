@@ -169,8 +169,30 @@ reauthenticated() {
 # while <user> pings <dst>? Proves the traffic is routed, not NATed.
 tcpdump_src() {
     timeout 10 tcpdump -ni br-vpn -c 1 "$2 and src host $1" >"$WORK/tcpdump.txt" 2>/dev/null &
-    pid=$!; sleep 1; ping_from "$3" "$4" >/dev/null 2>&1; wait "$pid" 2>/dev/null
+    pid=$!; sleep 2; ping_from "$3" "$4" >/dev/null 2>&1; wait "$pid" 2>/dev/null
     grep -q "$1" "$WORK/tcpdump.txt"
+}
+
+# spoof_dropped <user> <spoofed addr> <real addr> <4|6> <dst>: <user> pings
+# <dst> once with <spoofed addr> as source (added to the client's tun0 for
+# the test), then normally. Succeeds if the host saw the real source on
+# br-vpn (so the capture worked) and never the spoofed one: a client may
+# only send from its own VPN address (OpenVPN in user space, or the
+# kernel's ovpn module with DCO).
+spoof_dropped() {
+    u=$1 spoof=$2 real=$3 fam=$4 dst=$5
+    if [ "$fam" = 6 ]; then len=128 filter=icmp6 nodad=nodad; else len=32 filter=icmp nodad=""; fi
+    # shellcheck disable=SC2086
+    docker exec "$PREFIX-$u" ip "-$fam" addr add "$spoof/$len" dev tun0 $nodad >/dev/null 2>&1
+    timeout 12 tcpdump -lni br-vpn "$filter and (src host $spoof or src host $real)" >"$WORK/spoof.txt" 2>/dev/null &
+    pid=$!; sleep 2
+    docker exec "$PREFIX-$u" ping "-$fam" -c3 -W1 -I "$spoof" "$dst" >/dev/null 2>&1
+    # Remove it before the normal ping: while it is on tun0, the client's
+    # source address selection may pick it (IPv6 /128) for that ping too.
+    docker exec "$PREFIX-$u" ip "-$fam" addr del "$spoof/$len" dev tun0 >/dev/null 2>&1
+    docker exec "$PREFIX-$u" ping "-$fam" -c2 -W1 "$dst" >/dev/null 2>&1
+    sleep 1; kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    grep -q "$real" "$WORK/spoof.txt" && ! grep -q "$spoof" "$WORK/spoof.txt"
 }
 
 # skip <description> <reason>: report a check that could not run here.
@@ -190,6 +212,13 @@ for net in $(sql_root "SELECT cidr6 FROM vpn_pools WHERE cidr6 IS NOT NULL"); do
     check "host return route $net via br-vpn" sh -c "ip -6 route show $net | grep -q br-vpn"
 done
 check "pool snapshot data/vpn/pools.json has every pool"  snapshot_complete
+# Data channel offload: with the kernel's ovpn module loaded on the host,
+# OpenVPN 2.7 must use it (tun0 is then an "ovpn" device, not a tun device).
+if lsmod 2>/dev/null | grep -q '^ovpn '; then
+    check "OpenVPN uses kernel DCO (tun0 is an ovpn device)" sh -c "$DC exec -T openvpn ip -d link show tun0 </dev/null | grep -qw ovpn"
+else
+    skip "kernel DCO" "the ovpn module is not loaded on this host"
+fi
 # Free the sample users' leftover leases from earlier runs. A login refused
 # while RADIUS was frozen (deferred-authentication section) can leave a lease
 # that FreeRADIUS assigned after the hook gave up; it would only expire after
@@ -295,6 +324,7 @@ if ip -4 -o addr show | grep -q " $ROUTE_TARGET/"; then
     # Routed, not NATed: the host must see bob's VPN address as the source.
     if command -v tcpdump >/dev/null 2>&1; then
         check "host sees bob's real address $B (no NAT)" tcpdump_src "$B" icmp bob "$ROUTE_TARGET"
+        check "a spoofed source address from bob is dropped" spoof_dropped bob 10.20.2.250 "$B" 4 "$ROUTE_TARGET"
     else
         skip "host sees real client address (no NAT)" "tcpdump not installed"
     fi
@@ -305,6 +335,7 @@ if ip -6 -o addr show | grep -q " $ROUTE_TARGET6/"; then
     for u in alice bob; do check "$u -> $ROUTE_TARGET6 (on this host)" ping_from "$u" "$ROUTE_TARGET6"; done
     if command -v tcpdump >/dev/null 2>&1; then
         check "host sees bob's real IPv6 address $B6 (no NAT)" tcpdump_src "$B6" icmp6 bob "$ROUTE_TARGET6"
+        check "a spoofed IPv6 source address from bob is dropped" spoof_dropped bob 2001:db8:20:2::bad "$B6" 6 "$ROUTE_TARGET6"
     else
         skip "host sees real client IPv6 address (no NAT)" "tcpdump not installed"
     fi

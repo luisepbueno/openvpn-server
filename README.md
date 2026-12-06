@@ -34,7 +34,7 @@ client traffic ─> tun0 ─> container (client isolation only) ─> Docker host
 - **The container enforces only what the upstream firewall can't:**
   - **Client isolation:** VPN clients never reach each other, neither directly nor hairpinned back through the upstream network.
   - **The Docker network is off limits:** clients can't reach FreeRADIUS or anything else on the container's own Docker network.
-  - Source addresses can be trusted, because OpenVPN drops packets whose source doesn't match the client's assigned IP.
+  - Source addresses can be trusted, because packets whose source doesn't match the client's assigned address are dropped (by OpenVPN, or by the kernel with DCO).
 - **Clients have no certificates.** Everyone uses the same `client.ovpn` (the CA plus a `tls-crypt` key), and the server authenticates them through RADIUS.
 - **Fail-closed:** OpenVPN has no address pool of its own. A user without a group, with an unknown pool, or whose pool is full is refused.
 
@@ -59,6 +59,7 @@ Any Linux host that runs Docker will do. It needs:
 
 - **Docker Engine with the Compose v2 plugin** (`docker compose`).
 - **A TUN device**, `/dev/net/tun`. The `tun` kernel module must be loaded.
+- **Optional, for speed: the kernel's OpenVPN data channel offload module `ovpn`** (Linux 6.16 or later). With it loaded, the kernel encrypts and forwards VPN packets instead of OpenVPN in user space (DCO). Load it at boot: `echo ovpn > /etc/modules-load.d/ovpn.conf && modprobe ovpn`. Without it, OpenVPN works the same, only slower. `docker compose logs openvpn | grep DCO` shows `DCO device tun0 opened` when it's in use.
 - **Permission for the container to use `NET_ADMIN`.** Rootless Docker and some locked-down platforms don't allow it.
 - **The VPN port (`VPN_PORT`, UDP) reachable from your clients,** through every firewall and any cloud security group in between.
 - **IP forwarding** (Docker enables it for IPv4; `host/vpn-routes.sh` turns it on for IPv6) and **systemd**, for the routing unit below. Without systemd, run `host/vpn-routes.sh up` from your own boot scripts.
@@ -365,7 +366,7 @@ A client that disappears without saying goodbye (crash, network loss) is release
 
 ## Notes and limitations
 
-- **The server container is locked down.** It runs with a read-only root filesystem (only `/run` and `/tmp` are writable, in memory), `no-new-privileges`, and every Linux capability dropped except the six it needs (listed in `docker-compose.yml`). Its PKI mount is read-only. The server image holds only what the server runs: easy-rsa, openssl and ping live in a separate `tools` image (compose service `pki`, Dockerfile target `tools`), used by `init-pki.sh` and the e2e test clients. OpenVPN comes from Debian's package, so security fixes arrive with `docker compose build --pull`; compression is refused (`allow-compression no`).
+- **The server container is locked down.** It runs with a read-only root filesystem (only `/run` and `/tmp` are writable, in memory), `no-new-privileges`, and every Linux capability dropped except the six it needs (listed in `docker-compose.yml`). Its PKI mount is read-only. The server image holds only what the server runs: easy-rsa, openssl and ping live in a separate `tools` image (compose service `pki`, Dockerfile target `tools`), used by `init-pki.sh` and the e2e test clients. OpenVPN is Debian's 2.7 package from `trixie-backports` (trixie itself has 2.6, which can't use the kernel's `ovpn` module); everything else is from trixie. Backports are updated by their maintainers rather than the Debian security team, so rebuild regularly (`docker compose build --pull`) to pick up fixes. Compression is refused (`allow-compression no`).
 - **FreeRADIUS, MySQL and the `pki` tool container are locked down the same way:** read-only root filesystem, `no-new-privileges`, all capabilities dropped except the few each one needs to start and switch to its own user (listed with reasons in `docker-compose.yml`). FreeRADIUS and MySQL then run with no capabilities at all. MySQL also has its X Protocol listener (port 33060) turned off and file import/export disabled (`--secure-file-priv=NULL`), and its health check passes the root password through the environment rather than the command line.
 
 - **Authentication is deferred, so a slow RADIUS server stalls no tunnel.** OpenVPN is single-threaded and forwards no traffic while a hook script runs. `auth.py` therefore only checks the input, starts a background process and exits (code 2). That process asks RADIUS, which takes at most `RADIUS_TIMEOUT` × (`RADIUS_RETRIES` + 1), so 9 s by default, and then writes the decision into OpenVPN's `auth_control_file`. Accounting (Start and Stop) is sent from background processes too. A login that gets no decision fails after `hand-window` (60 s). The compose file runs the container with `init: true`, so these background processes are reaped when they end.

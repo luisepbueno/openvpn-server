@@ -104,6 +104,13 @@ docker compose exec openvpn python3 -m unittest discover -s /opt/vpn-tests -v
 - **In unlang, `reject` inside `post-auth` turns the reply into an Access-Reject.** The site uses that for users without a pool and for full pools.
 - **Clients without `explicit-exit-notify` keep their lease** until the server's ping timeout (about 120 s). The generated profile includes it.
 
+## Data channel offload (DCO)
+
+- OpenVPN is 2.7 from `trixie-backports` (Dockerfile). 2.7 drives the kernel's `ovpn` module (Linux 6.16+), which the host loads (`/etc/modules-load.d/ovpn.conf`); a container can't load modules. Without the module, OpenVPN falls back to user space by itself.
+- DCO needs `CAP_SETPCAP` in the container, so OpenVPN can keep `NET_ADMIN` after switching to nobody. Without it OpenVPN silently disables DCO ("lacking CAP_SETPCAP").
+- With DCO, the kernel drops packets whose source isn't the client's VPN address (`spoof_dropped` in `tests/e2e.sh`). Client isolation still works, because forwarded packets pass the container's nftables like before.
+- Options that DCO doesn't support make OpenVPN fall back to user space without failing: non-AEAD ciphers, compression, `fragment`, `shaper` and the like. Don't add them. The e2e checks that tun0 is an `ovpn` device whenever the host has the module loaded.
+
 ## Optional services
 
 - `mysql` and `freeradius` are compose profiles (`COMPOSE_PROFILES=mysql,freeradius` by default), so either can be replaced by an external server (`SQL_HOST`, `RADIUS_SERVER`). `openvpn`'s `depends_on` on them uses `required: false`, so keep that. Don't hard-code their container names or addresses outside compose, `clients.conf` and `host/vpn-routes.sh`. The protected list in `entrypoint.sh` resolves `RADIUS_SERVER`, so an external server is blocked for clients too.

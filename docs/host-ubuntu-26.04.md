@@ -46,6 +46,15 @@ echo tun | sudo tee /etc/modules-load.d/tun.conf
 sudo modprobe tun
 ```
 
+Load the kernel's OpenVPN data channel offload module too (DCO: the kernel encrypts and forwards VPN packets, which is much faster than OpenVPN in user space). Ubuntu 26.04's kernel ships it:
+
+```sh
+echo ovpn | sudo tee /etc/modules-load.d/ovpn.conf
+sudo modprobe ovpn
+```
+
+After the stack is up, `docker compose logs openvpn | grep DCO` should show `DCO device tun0 opened`.
+
 ## 3. Deploy the project
 
 `/opt/vpn` holds the RADIUS secret and the PKI, so only root can enter it (mode 750). Run all project commands **in a root shell**. A plain `cd /opt/vpn` as your admin user fails with "Permission denied".
@@ -98,7 +107,7 @@ Notes:
 ```sh
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
-sudo ufw limit 22/tcp                   # SSH, rate-limited; narrow it with "from <admin-cidr>" if you can
+sudo ufw allow 22/tcp                   # SSH; narrow it with "from <admin-cidr>" if you can
 sudo ufw allow 1194/udp                 # VPN_PORT
 sudo ufw enable
 ```
@@ -118,7 +127,7 @@ ufw filters IPv6 too (`IPV6=yes` in `/etc/default/ufw`, the default), so these r
   sudo ufw allow from 2001:db8:8:1::/64 to 2001:db8:ffff::1 port 443 proto tcp
   ```
 
-- **SSH:** `ufw limit 22/tcp` lets VPN clients reach SSH on all host addresses. Restrict it if they shouldn't, e.g. `sudo ufw deny from 10.8.1.0/24 to any port 22` for every pool (IPv4 and IPv6), placed before the limit rule (`ufw insert 1 …`).
+- **SSH:** `ufw allow 22/tcp` lets VPN clients reach SSH on all host addresses. Restrict it if they shouldn't, e.g. `sudo ufw deny from 10.8.1.0/24 to any port 22` for every pool (IPv4 and IPv6), placed before the allow rule (`ufw insert 1 …`).
 
 If the host runs at a cloud provider, apply the same rules in its security group or network firewall. That is, allow SSH from admin networks only and UDP `VPN_PORT` from anywhere.
 
@@ -269,7 +278,7 @@ sudo augenrules --load
 
 ## 11. Checklist
 
-- [ ] `sudo ufw status verbose` shows only SSH (limited), the VPN port, and any rules you added for VPN access to host services.
+- [ ] `sudo ufw status verbose` shows only SSH, the VPN port, and any rules you added for VPN access to host services.
 - [ ] `systemctl is-active vpn-routes` is `active`, and `sh /opt/vpn/host/vpn-routes.sh status` shows the return route (plus the uplink rule if `UPLINK_GATEWAY` is set).
 - [ ] OPNsense has a static route for every pool (`cidr` and `cidr6`) via this host, and rules per pool subnet (IPv4 and IPv6).
 - [ ] `sudo ss -tulpn` shows no unexpected listeners. sshd should be the only one: with `userland-proxy: false`, the VPN port is forwarded by iptables, so no listening process shows up for it.

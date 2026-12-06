@@ -17,6 +17,11 @@ services:
     #   CHOWN           entrypoint hands /run/openvpn to nobody
     #   DAC_OVERRIDE    root reads/writes nobody's 0700 /run/openvpn
     #   KILL            tini (root) forwards docker stop to OpenVPN (nobody)
+    #   SETPCAP         OpenVPN keeps NET_ADMIN across the switch to nobody,
+    #                   which kernel DCO needs; without it OpenVPN logs
+    #                   "lacking CAP_SETPCAP ... Disabling data channel
+    #                   offload". It can only reshape capabilities the
+    #                   container already has (bounding set, no-new-privileges).
     cap_drop:
       - ALL
     cap_add:
@@ -26,6 +31,7 @@ services:
       - CHOWN
       - DAC_OVERRIDE
       - KILL
+      - SETPCAP
     security_opt:
       - no-new-privileges:true
     read_only: true

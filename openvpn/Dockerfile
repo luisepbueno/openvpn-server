@@ -8,9 +8,16 @@ FROM debian:trixie-slim AS server
 ENV DEBIAN_FRONTEND=noninteractive \
     # The root filesystem is read-only at runtime (compose read_only).
     PYTHONDONTWRITEBYTECODE=1
-RUN apt-get update \
+# OpenVPN 2.7 from trixie-backports: it drives the kernel's own data channel
+# offload module "ovpn" (Linux 6.16+), so the host kernel encrypts and
+# forwards VPN packets instead of OpenVPN in user space. Trixie's 2.6 only
+# knows the out-of-tree ovpn-dco-v2 module. Without the module on the host,
+# 2.7 falls back to user space by itself. Everything else comes from trixie.
+RUN echo "deb http://deb.debian.org/debian trixie-backports main" > /etc/apt/sources.list.d/backports.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends -t trixie-backports openvpn \
  && apt-get install -y --no-install-recommends \
-        openvpn python3 nftables iproute2 ca-certificates \
+        python3 nftables iproute2 ca-certificates \
         python3-pyrad python3-pymysql python3-cryptography \
  && rm -rf /var/lib/apt/lists/*
 
