@@ -88,7 +88,7 @@ services:
         required: false
 
   # Bundled RADIUS server. Enabled by COMPOSE_PROFILES=...,freeradius in .env;
-  # leave the profile out to use an external server (RADIUS_SERVER, README).
+  # leave the profile out to use an external server (RADIUS_SERVER, docs/database-and-radius.md).
   freeradius:
     image: freeradius/freeradius-server:latest-3.2
     profiles: ["freeradius"]

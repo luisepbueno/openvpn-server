@@ -1,6 +1,6 @@
 # Host setup and hardening: Ubuntu 26.04 LTS
 
-This guide prepares and hardens an Ubuntu 26.04 server to run this VPN. The VPN itself works on any Linux host that runs Docker (see [README.md](../README.md#host-requirements)). Only this guide is Ubuntu-specific.
+This guide prepares and hardens an Ubuntu 26.04 server to run this VPN. The VPN itself works on any Linux host that runs Docker (see [Installation](installation.md#host-requirements)). Only this guide is Ubuntu-specific.
 
 Everything below runs as a sudo-capable admin user, on a fresh minimal Ubuntu Server install.
 
@@ -76,7 +76,7 @@ systemctl daemon-reload && systemctl enable --now vpn-routes
 docker compose exec -T openvpn make-profile.sh > client.ovpn
 ```
 
-Then run the checks in [README.md](../README.md#testing-end-to-end). `apt install tcpdump` lets `tests/e2e.sh` also confirm that traffic isn't NATed.
+Then run the checks in [Testing end to end](testing.md). `apt install tcpdump` lets `tests/e2e.sh` also confirm that traffic isn't NATed.
 
 **Uplink to OPNsense.** If OPNsense is reached through a next hop other than the host's default gateway, e.g. on a transfer network, set the next hop in `.env` and re-apply the routes:
 
