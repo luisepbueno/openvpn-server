@@ -17,16 +17,6 @@ docker compose restart openvpn
 
 On an external database, run the same scripts with an account that may alter the tables.
 
-## Upgrading FreeRADIUS
-
-The FreeRADIUS image is pinned to an exact release in `docker-compose.yml` (`freeradius/freeradius-server:3.2.11`), so a pull never changes it unnoticed. To move to a newer 3.2.x:
-
-1. Change the tag in `docker-compose.yml`.
-2. `docker compose pull freeradius && docker compose up -d freeradius`.
-3. Run the end-to-end test ([Testing end to end](testing.md)). Its RADIUS, ippool and accounting checks cover the parts that a new version could break.
-
-The bundled schema (`mysql/init/01-schema.sql`) is copied from the image's 3.2.11 schema. If a new release changes that schema, it ships its own upgrade notes; apply them to the database too.
-
 ## Upgrading from pools.json
 
 Older versions read the pools from `openvpn/pools.json`. To move an existing installation to the pool tables:

@@ -96,7 +96,7 @@ services:
   # Bundled RADIUS server. Enabled by COMPOSE_PROFILES=...,freeradius in .env;
   # leave the profile out to use an external server (RADIUS_SERVER, docs/database-and-radius.md).
   # Pinned to an exact release, so every install runs the version tests/e2e.sh passed
-  # with. To upgrade, change the tag and re-run the e2e test (docs/upgrading.md).
+  # with. To move to a newer one, change the tag and re-run the e2e test.
   freeradius:
     image: freeradius/freeradius-server:3.2.11
     profiles: [ "freeradius" ]
