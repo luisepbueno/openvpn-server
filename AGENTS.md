@@ -34,7 +34,7 @@ One OpenVPN 2.7 server running in Docker, with a single instance on a single UDP
 - **Passwords are never stored in `radpostauth`.** The stock post-auth query writes `User-Password` into `pass`, and the `radpostauth_no_password` trigger blanks it. Keep the trigger, including on external databases.
 - **FreeRADIUS' database user is least-privilege:** read access to the user/group tables, write access only to `radacct` and `radpostauth`, and `SELECT, UPDATE` on `vpn_ippool`. OpenVPN's user (`vpn_openvpn`) may only read the pool tables and maintain `vpn_ippool`. Admin changes go through root or a separate admin account.
 - **If SQL is down, logins are rejected** (fail-closed). `pool { start = 0 }` keeps FreeRADIUS starting while the database is unavailable.
-- **Schema changes need a migration.** `mysql/init/` runs only on an empty `data/mysql`, so a schema change must come with SQL for existing databases, in `mysql/upgrade/<date>-<name>.sql` (listed in [docs/upgrading.md](docs/upgrading.md)).
+- **Schema changes go into `mysql/init/`.** It runs only on an empty `data/mysql`, so test a schema change on a fresh database. There are no upgrade scripts for existing databases yet.
 
 - **The pool tables in MySQL are the single source of truth** for the subnets and gateways. Don't hard-code addresses in `server.conf` or in the scripts. OpenVPN reads them only at startup (`sync-pools`), so pool changes need an openvpn restart, which also re-syncs `vpn_ippool` and frees every lease. Everything else reads the snapshot: the hooks, `tun-up.sh`, `nft-gen.py` and `host/vpn-routes.sh`.
 - **Hooks never talk to MySQL.** Only `entrypoint.sh` does (as root, with the `SQL_*` env). An invalid pool table stops the container (fail-closed); pools are validated in one place, `parse_pools`.
@@ -44,7 +44,7 @@ One OpenVPN 2.7 server running in Docker, with a single instance on a single UDP
 - **Pools are /16 to /30** (`MAX_POOL_PREFIX`), because every address is a `vpn_ippool` row.
 - **No `server` or `ifconfig-pool` directive in `server.conf`.** Addresses come only from `client-connect`. A user without a valid pool must be refused (fail-closed). `server` would also add an `ifconfig-push` constraint that rejects addresses outside the `--ifconfig` subnet, which breaks every pool but the first.
 - **Every pool is its own subnet with its own gateway.**
-  - There is no supernet; the removed top-level `supernet`/`gateway`/`supernet6`/`gateway6` keys are rejected.
+  - There is no supernet.
   - `ifconfig-push` uses the pool's netmask.
   - `route-gateway` is pushed per client by `build_client_config`. There is no global one in `entrypoint.sh`.
   - Gateways are never allocated.

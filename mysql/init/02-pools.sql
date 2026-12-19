@@ -1,6 +1,5 @@
 -- VPN address pools (run after 01-schema.sql). Every statement is
--- idempotent, so it can be run again. Databases created with an older
--- layout need the scripts in mysql/upgrade/ instead.
+-- idempotent, so it can be run again.
 --
 --   docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"' < mysql/init/02-pools.sql
 --

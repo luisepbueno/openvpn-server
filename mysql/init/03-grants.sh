@@ -10,7 +10,7 @@
 # startup and fills vpn_ippool.
 #
 # Sourced by the mysql image's entrypoint on first start only. Safe to run
-# again, e.g. after an upgrade (it also resets vpn_openvpn's password):
+# again (it also resets vpn_openvpn's password):
 #   docker compose exec -T mysql sh < mysql/init/03-grants.sh
 # For an external server, run the same statements by hand with your names.
 # No "set -u" or "exit": the image sources non-executable init scripts into

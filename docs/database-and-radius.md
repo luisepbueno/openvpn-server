@@ -13,7 +13,7 @@ On its first start (empty `data/mysql/`), it runs [mysql/init/](../mysql/init/):
 - [03-grants.sh](../mysql/init/03-grants.sh): grants that limit FreeRADIUS' database user to reading users and groups, writing accounting and leasing addresses, and create OpenVPN's account (`SQL_OPENVPN_USER`), which may only read the pool tables and maintain `vpn_ippool`;
 - the sample pools and users, if `SQL_SAMPLE_DATA=true`.
 
-These scripts never run again. Later schema changes must be applied by hand (see [Upgrading](upgrading.md)).
+These scripts never run again.
 
 ## External MySQL / MariaDB
 

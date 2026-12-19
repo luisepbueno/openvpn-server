@@ -90,7 +90,7 @@ OpenVPN is Debian's 2.7 package from `trixie-backports`, which can use the kerne
 | `openvpn/scripts/` | Hook scripts (`auth.py`, `connect.py`, `disconnect.py`), `vpnlib.py`, `nft-gen.py`, `radtest.py`, `vpn-pool.py` (pool admin tool) |
 | `openvpn/tools/` | `init-pki.sh`, `make-profile.sh` |
 | `freeradius/` | `clients.conf`, the `sql` module (users, groups and accounting in MySQL), the `sqlippool` instances and their queries (address assignment), and the slim `default` site |
-| `mysql/init/`, `mysql/upgrade/` | Database schema (including the pool tables), grants and optional sample data, loaded on the bundled database's first start; schema upgrades for existing databases |
+| `mysql/init/` | Database schema (including the pool tables), grants and optional sample data, loaded on the bundled database's first start |
 | `host/` | `vpn-routes.sh` and its systemd unit: host routing for the VPN subnets; `vpn-pool.sh`: add, list and remove pools |
 | `tests/e2e.sh` | End-to-end test against a running stack |
 | `docs/` | Detailed documentation |

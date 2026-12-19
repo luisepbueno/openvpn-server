@@ -158,7 +158,7 @@ Requirements: a Linux host with Docker Engine and the Compose v2 plugin, `/dev/n
    ```
 
    > [!note]
-   > The bundled database runs `mysql/init/` only on its first start, on an empty `data/mysql/`. Schema changes later need [Upgrading](docs/upgrading.md).
+   > The bundled database runs `mysql/init/` only on its first start, on an empty `data/mysql/`.
 
 5. Install the host routes.
 
@@ -279,7 +279,6 @@ More: [Security and limitations](docs/security-and-limitations.md).
   - [Managing pools](docs/pools.md)
   - [Managing users and groups](docs/users-and-groups.md)
   - [Database and RADIUS](docs/database-and-radius.md)
-  - [Upgrading](docs/upgrading.md)
   - [Operations](docs/operations.md)
   - [Testing end to end](docs/testing.md)
   - [Security and limitations](docs/security-and-limitations.md)
