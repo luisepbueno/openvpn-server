@@ -63,6 +63,7 @@ One OpenVPN 2.7 server running in Docker, with a single instance on a single UDP
   - Accounting in `connect.py` and `disconnect.py` (Start, Stop, the refusal Stop) goes through `vpnlib.in_background`. `connect.py` itself does only local work, so it isn't deferred.
   - `in_background` double-forks; the compose service needs `init: true` (tini as PID 1) to reap the workers. Don't remove it.
   - Without `auth_control_file` in the env (e.g. a manual run), `auth.py` decides inline.
+  - The worst-case RADIUS wait, `RADIUS_TIMEOUT` x (`RADIUS_RETRIES` + 1), must stay below OpenVPN's `hand-window` (`vpnlib.HAND_WINDOW`, 60 s). `settings_from_env` refuses anything else, so the container doesn't start. If you set `hand-window` in `server.conf`, update `HAND_WINDOW` too.
 - **`pyrad` is imported lazily** inside the RADIUS functions, so the tests run without it.
 - **Hook scripts log to stderr** through `vpnlib.log()`, which ends up in `docker compose logs openvpn`.
 - **Client isolation is absolute, for both families.** Clients never reach each other, neither through tun0 → tun0 nor hairpinned through the upstream network (traffic arriving from outside with a VPN source address, `ip saddr` or `ip6 saddr`). The drop rules must stay before the accept rules in `nft-gen.py`. Don't reintroduce exceptions such as `peers`.

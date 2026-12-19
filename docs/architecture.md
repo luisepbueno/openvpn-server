@@ -75,8 +75,24 @@ FreeRADIUS assigns the addresses from the table `vpn_ippool` (its `sqlippool` mo
 
 ## Deferred authentication
 
-Authentication is deferred, so a slow RADIUS server stalls no tunnel. OpenVPN is single-threaded and forwards no traffic while a hook script runs. `auth.py` therefore only checks the input, starts a background process and exits (code 2). That process asks RADIUS, which takes at most `RADIUS_TIMEOUT` × (`RADIUS_RETRIES` + 1), so 9 s by default, and then writes the decision into OpenVPN's `auth_control_file`. Accounting (Start and Stop) is sent from background processes too. A login that gets no decision fails after `hand-window` (60 s). The compose file runs the container with `init: true`, so these background processes are reaped when they end.
+Authentication is deferred, so a slow RADIUS server stalls no tunnel. OpenVPN is single-threaded and forwards no traffic while a hook script runs. `auth.py` therefore only checks the input, starts a background process and exits (code 2). That process asks RADIUS, which takes at most `RADIUS_TIMEOUT` × (`RADIUS_RETRIES` + 1), so 9 s by default (both settable in `.env`; openvpn refuses to start if the product reaches 60 s), and then writes the decision into OpenVPN's `auth_control_file`. Accounting (Start and Stop) is sent from background processes too. A login that gets no decision fails after `hand-window` (60 s). The compose file runs the container with `init: true`, so these background processes are reaped when they end.
 
 ## Data channel offload (DCO)
 
 OpenVPN is Debian's 2.7 package from `trixie-backports`, which can use the kernel's `ovpn` module (Linux 6.16 or later). With the module loaded on the host, the kernel encrypts and forwards VPN packets instead of OpenVPN in user space. Without it, OpenVPN works the same, only slower. See [Installation](installation.md#host-requirements) for loading the module.
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `docker-compose.yml` | `openvpn`, `freeradius` and `mysql` on a private dual-stack network (172.30.0.0/24, fd00:172:30::/64), plus the `pki` tool service |
+| `openvpn/server.conf` | OpenVPN 2.7 server config |
+| `openvpn/scripts/` | Hook scripts (`auth.py`, `connect.py`, `disconnect.py`), `vpnlib.py`, `nft-gen.py`, `radtest.py`, `vpn-pool.py` (pool admin tool) |
+| `openvpn/tools/` | `init-pki.sh`, `make-profile.sh` |
+| `freeradius/` | `clients.conf`, the `sql` module (users, groups and accounting in MySQL), the `sqlippool` instances and their queries (address assignment), and the slim `default` site |
+| `mysql/init/`, `mysql/upgrade/` | Database schema (including the pool tables), grants and optional sample data, loaded on the bundled database's first start; schema upgrades for existing databases |
+| `host/` | `vpn-routes.sh` and its systemd unit: host routing for the VPN subnets; `vpn-pool.sh`: add, list and remove pools |
+| `tests/e2e.sh` | End-to-end test against a running stack |
+| `docs/` | Detailed documentation |
+| `data/pki/`, `data/mysql/`, `data/vpn/` | Generated CA, server cert and keys; the bundled database; the pool snapshot `pools.json` that OpenVPN writes at startup (all git-ignored) |
+| `examples/client.sample.conf` | Annotated client config, with each option explained |

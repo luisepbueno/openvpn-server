@@ -56,6 +56,11 @@ PROTECTED_FILE = os.path.join(RUN_DIR, "protected")
 # waits for client-connect. Older entries are treated as missing and pruned.
 SESSION_MAX_AGE = 300
 
+# OpenVPN's hand-window (seconds; its default, server.conf doesn't change it):
+# a deferred login without a decision by then fails. settings_from_env keeps
+# the worst-case RADIUS wait below it.
+HAND_WINDOW = 60
+
 
 # Largest IPv4 pool: sync-pools creates one vpn_ippool row per address (and
 # as many IPv6 rows), so a /16 (65534 hosts) is the practical limit.
@@ -738,18 +743,39 @@ def settings_from_env(env):
 
     Called once by entrypoint.sh (`vpnlib.py write-settings`); the result is
     saved to settings.json because hook scripts do not see the container env.
-    RADIUS_SECRET is mandatory; everything else has a default.
+    RADIUS_SECRET is mandatory; everything else has a default. Bad numbers
+    raise ConfigError, so the container refuses to start (fail-closed) rather
+    than every login failing later.
     """
     secret = env.get("RADIUS_SECRET")
     if not secret:
         raise ConfigError("RADIUS_SECRET is not set")
+
+    def number(name, default, minimum):
+        """Read an integer setting, at least `minimum`."""
+        raw = env.get(name) or default
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ConfigError(f"{name} is not a number: {raw!r}") from None
+        if value < minimum:
+            raise ConfigError(f"{name} must be at least {minimum}: {value}")
+        return value
+
+    timeout = number("RADIUS_TIMEOUT", "3", 1)
+    retries = number("RADIUS_RETRIES", "2", 0)
+    # The deferred auth worker must decide before OpenVPN's hand-window
+    # (server.conf, 60 s) runs out; otherwise every slow login just fails.
+    if timeout * (retries + 1) >= HAND_WINDOW:
+        raise ConfigError(f"RADIUS_TIMEOUT x (RADIUS_RETRIES + 1) must stay below {HAND_WINDOW} s "
+                          f"(OpenVPN's hand-window): {timeout} x {retries + 1}")
     return {
         "server": env.get("RADIUS_SERVER", "freeradius"),
-        "auth_port": int(env.get("RADIUS_AUTH_PORT", "1812")),
-        "acct_port": int(env.get("RADIUS_ACCT_PORT", "1813")),
+        "auth_port": number("RADIUS_AUTH_PORT", "1812", 1),
+        "acct_port": number("RADIUS_ACCT_PORT", "1813", 1),
         "secret": secret,
-        "timeout": int(env.get("RADIUS_TIMEOUT", "3")),
-        "retries": int(env.get("RADIUS_RETRIES", "2")),
+        "timeout": timeout,
+        "retries": retries,
         "nas_identifier": env.get("NAS_IDENTIFIER", "openvpn"),
         "message_authenticator": env.get("RADIUS_MESSAGE_AUTHENTICATOR", "yes").lower() in ("1", "yes", "true"),
     }

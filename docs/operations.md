@@ -32,6 +32,37 @@ Set `RADIUS_DEBUG=true` in `.env` and run `docker compose up -d freeradius`, whi
 | Update images | `docker compose build --pull && docker compose up -d` (OpenVPN comes from backports; rebuild regularly) |
 | New client profile | `docker compose exec -T openvpn make-profile.sh > client.ovpn` |
 
+## Backup and restore
+
+What to back up:
+
+| Path | Contents | If lost |
+|---|---|---|
+| `.env` | All secrets and settings | Every service needs new secrets; re-register the host on an external RADIUS server |
+| `data/pki/` | CA, server certificate and keys, `tls-crypt` key | Run `init-pki.sh` again and re-issue `client.ovpn` to every user |
+| The database (`data/mysql/` with the bundled one) | Users, groups, pools, settings, accounting | Every user, group and pool must be re-created |
+
+`data/vpn/pools.json` needs no backup: OpenVPN rewrites it at every start. Encrypt the backups; `.env` and `data/pki/` hold secrets.
+
+Dump the database instead of copying `data/mysql/` while it runs:
+
+```sh
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --triggers "$MYSQL_DATABASE"' | gzip > radius-$(date +%F).sql.gz
+```
+
+`radacct` grows with every session. Archive or prune old rows (`acctstoptime` older than your retention period) as your policy requires.
+
+To restore onto a new host: copy the project, `.env` and `data/pki/` back, start the database alone (its first start creates the schema and grants from `.env`), load the dump, then start the rest:
+
+```sh
+docker compose up -d mysql
+gunzip -c radius-YYYY-MM-DD.sql.gz | docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"'
+docker compose up -d
+systemctl restart vpn-routes
+```
+
+Keep `SQL_SAMPLE_DATA=false` in `.env` for a restore. Existing `client.ovpn` files keep working, because the CA and `tls-crypt` key come from the restored `data/pki/`.
+
 ## Tests
 
 ```sh

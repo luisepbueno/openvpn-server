@@ -263,14 +263,7 @@ sudo augenrules --load
 
 ## 10. Secrets and backups
 
-- **Back up `/opt/vpn/.env` and `/opt/vpn/data/pki/`.** If you lose them, you have to re-issue `client.ovpn` to every user. Encrypt the backups.
-- **Back up the database** (users, groups, pools and accounting) with a consistent dump rather than copying `data/mysql/` while it runs:
-
-  ```sh
-  docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --triggers radius' | gzip > radius-$(date +%F).sql.gz
-  ```
-
-  `radacct` grows with every session. Archive or prune old rows (`acctstoptime` older than your retention period) as your policy requires.
+- **Back up `/opt/vpn/.env`, `/opt/vpn/data/pki/` and a database dump,** encrypted. What to back up, the dump command and the restore steps are in [Operations: backup and restore](operations.md#backup-and-restore). Keep the backups off this host.
 - **Rotate `SQL_PASSWORD`** with `ALTER USER 'radius'@'%' IDENTIFIED BY '…'` as root, then update `.env` and run `docker compose up -d`. The `MYSQL_*` variables are only read on the database's first start.
 - **Rotate `SQL_OPENVPN_PASSWORD`** by updating `.env`, then `docker compose up -d mysql`, `docker compose exec -T mysql sh < mysql/init/03-grants.sh` (it sets the new password) and `docker compose up -d`.
 - **Move the CA private key offline** after `init-pki.sh`, from `data/pki/easyrsa/private/ca.key`. The running server doesn't need it, only issuing or re-issuing certificates does.

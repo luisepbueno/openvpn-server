@@ -54,6 +54,12 @@ services:
       RADIUS_ACCT_PORT: ${RADIUS_ACCT_PORT:-1813}
       RADIUS_SECRET: ${RADIUS_SECRET:?set RADIUS_SECRET in .env}
       NAS_IDENTIFIER: ${NAS_IDENTIFIER:-openvpn}
+      # Per RADIUS request: wait RADIUS_TIMEOUT s, resend RADIUS_RETRIES times.
+      # The worst case must stay below OpenVPN's 60 s hand-window, or the
+      # container refuses to start (vpnlib.settings_from_env).
+      RADIUS_TIMEOUT: ${RADIUS_TIMEOUT:-3}
+      RADIUS_RETRIES: ${RADIUS_RETRIES:-2}
+      RADIUS_MESSAGE_AUTHENTICATOR: ${RADIUS_MESSAGE_AUTHENTICATOR:-yes}
       VPN_PUBLIC_HOST: ${VPN_PUBLIC_HOST:-}
       VPN_PUBLIC_HOST6: ${VPN_PUBLIC_HOST6:-}
       VPN_PORT: ${VPN_PORT:-1194}

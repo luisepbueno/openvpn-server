@@ -196,6 +196,35 @@ class TestConfig(Base):
                          [(4, "10.8.1.1/24"), (6, "2001:db8:8:1::1/64"), (4, "10.20.2.2/30")])
 
 
+class TestSettings(unittest.TestCase):
+    """RADIUS settings from the container env (settings_from_env)."""
+
+    def test_defaults_and_overrides(self):
+        """Unset variables get their defaults; set ones are used."""
+        s = vpnlib.settings_from_env({"RADIUS_SECRET": "x"})
+        self.assertEqual((s["timeout"], s["retries"], s["nas_identifier"]), (3, 2, "openvpn"))
+        s = vpnlib.settings_from_env({"RADIUS_SECRET": "x", "RADIUS_TIMEOUT": "5", "RADIUS_RETRIES": "0",
+                                      "NAS_IDENTIFIER": "vpn1"})
+        self.assertEqual((s["timeout"], s["retries"], s["nas_identifier"]), (5, 0, "vpn1"))
+        # An empty value (compose passes "" for an unset variable) means the default.
+        s = vpnlib.settings_from_env({"RADIUS_SECRET": "x", "RADIUS_TIMEOUT": "", "RADIUS_RETRIES": ""})
+        self.assertEqual((s["timeout"], s["retries"]), (3, 2))
+
+    def test_invalid(self):
+        """No secret, non-numbers, out-of-range values and waits beyond hand-window are refused."""
+        for env in ({},
+                    {"RADIUS_TIMEOUT": "abc"},
+                    {"RADIUS_TIMEOUT": "0"},
+                    {"RADIUS_RETRIES": "-1"},
+                    {"RADIUS_AUTH_PORT": "x"},
+                    {"RADIUS_TIMEOUT": "20", "RADIUS_RETRIES": "2"},     # 60 s: not below hand-window
+                    {"RADIUS_TIMEOUT": "10", "RADIUS_RETRIES": "5"}):
+            if env:
+                env = {"RADIUS_SECRET": "x", **env}
+            with self.subTest(env=env), self.assertRaises(vpnlib.ConfigError):
+                vpnlib.settings_from_env(env)
+
+
 class TestAddresses(Base):
     """Addresses assigned by FreeRADIUS, and the local session registry."""
 
