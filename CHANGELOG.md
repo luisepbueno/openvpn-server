@@ -18,5 +18,6 @@ First release.
 - Deferred authentication: the hooks never make OpenVPN wait for RADIUS, so a slow RADIUS server doesn't stall other tunnels.
 - Client isolation for IPv4 and IPv6, and routing without NAT to an upstream firewall, which sees the real client addresses. The host's return routes come from `host/vpn-routes.sh` (systemd unit).
 - Hardened containers: read-only file systems, `no-new-privileges` and `cap_drop: ALL` with only the capabilities each service needs. PKI tools live in a separate image.
+- FreeRADIUS image pinned to 3.2.11, so a pull doesn't change the tested version.
 - MySQL and FreeRADIUS are optional compose profiles, so an external database or RADIUS server can replace them.
 - Unit tests (`openvpn/tests`) and an end-to-end test (`tests/e2e.sh`).
