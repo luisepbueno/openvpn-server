@@ -270,6 +270,7 @@ More: [Security and limitations](docs/security-and-limitations.md).
 
 - Tickets: no issue tracker yet.
 - Repository: `git@github.com:luisepbueno/openvpn-server.git`
+- Release history: [CHANGELOG.md](CHANGELOG.md)
 - Documentation:
   - [How it works](docs/architecture.md)
   - [Installation](docs/installation.md)
