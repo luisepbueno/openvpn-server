@@ -17,7 +17,7 @@ These scripts never run again. Later schema changes must be applied by hand (see
 
 ## External MySQL / MariaDB
 
-1. Remove `mysql` from `COMPOSE_PROFILES` and set `SQL_HOST`, `SQL_PORT`, `SQL_DATABASE`, `SQL_USER`, `SQL_PASSWORD` and `SQL_OPENVPN_PASSWORD` in `.env`.
+1. Remove `mysql` from `COMPOSE_PROFILES` and set `SQL_HOST`, `SQL_PORT`, `SQL_DATABASE`, `SQL_USER`, `SQL_PASSWORD` and `SQL_OPENVPN_PASSWORD` in `.env`. `SQL_ROOT_PASSWORD` is not needed: only the bundled database uses it.
 2. On the server, create the database and both users, load `01-schema.sql`, `02-pools.sql` and `02-vpn.sql`, and grant what [03-grants.sh](../mysql/init/03-grants.sh) grants:
    - FreeRADIUS' user: `SELECT` on `radcheck`, `radreply`, `radgroupcheck`, `radgroupreply`, `radusergroup` and `nas`; `SELECT, INSERT, UPDATE` on `radacct`; `INSERT` on `radpostauth`; `SELECT, UPDATE` on `vpn_ippool`;
    - OpenVPN's user: `SELECT` on `vpn_pools`, `vpn_pool_routes` and `vpn_settings`; `SELECT, INSERT, UPDATE, DELETE` on `vpn_ippool`.

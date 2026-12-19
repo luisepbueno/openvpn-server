@@ -97,7 +97,7 @@ services:
   # leave the profile out to use an external server (RADIUS_SERVER, docs/database-and-radius.md).
   freeradius:
     image: freeradius/freeradius-server:latest-3.2
-    profiles: ["freeradius"]
+    profiles: [ "freeradius" ]
     restart: unless-stopped
     # Hardening: FreeRADIUS starts as root, reads its configuration (parts
     # of it are freerad-owned, mode 0750) and switches to freerad (uid 101):
@@ -184,16 +184,28 @@ services:
         required: false
     # No published ports: only reachable from the compose network.
 
-  # Bundled database for users, groups, pools and accounting. Enabled by
-  # COMPOSE_PROFILES=mysql in .env; leave the profile out to use an external
-  # server (SQL_HOST). mysql/init/ runs once, on an empty data/mysql.
+    # Bundled database for users, groups, pools and accounting. Enabled by
+    # COMPOSE_PROFILES=mysql in .env; leave the profile out to use an external
+    # server (SQL_HOST). mysql/init/ runs once, on an empty data/mysql.
   mysql:
     image: mysql:8.4
-    profiles: ["mysql"]
+    profiles: [ "mysql" ]
     restart: unless-stopped
     # Less to attack: no X Protocol listener (port 33060, unused here), and
     # no file import/export (LOAD DATA INFILE / SELECT ... INTO OUTFILE).
-    command: ["mysqld", "--mysqlx=OFF", "--secure-file-priv=NULL"]
+    command: [ "mysqld", "--mysqlx=OFF", "--secure-file-priv=NULL" ]
+    # SQL_ROOT_PASSWORD is optional in .env (an external database doesn't
+    # need it), so the bundled one checks for it itself before the image's
+    # entrypoint runs: its init scripts and healthcheck log in as root.
+    # "sh -c script docker-entrypoint.sh <command>": the command above
+    # becomes "$@".
+    entrypoint:
+      - sh
+      - -c
+      - |
+        [ -n "$$MYSQL_ROOT_PASSWORD" ] || { echo "mysql: set SQL_ROOT_PASSWORD in .env (required by the bundled database)" >&2; exit 1; }
+        exec docker-entrypoint.sh "$$@"
+      - docker-entrypoint.sh
     # Hardening: the image's entrypoint runs as root, fixes the ownership of
     # the data directory and switches to mysql (uid 999):
     #   CHOWN           chown data/mysql to mysql (first start)
@@ -218,7 +230,7 @@ services:
       MYSQL_DATABASE: ${SQL_DATABASE:-radius}
       MYSQL_USER: ${SQL_USER:-radius}
       MYSQL_PASSWORD: ${SQL_PASSWORD:?set SQL_PASSWORD in .env}
-      MYSQL_ROOT_PASSWORD: ${SQL_ROOT_PASSWORD:?set SQL_ROOT_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${SQL_ROOT_PASSWORD:-}
       SQL_SAMPLE_DATA: ${SQL_SAMPLE_DATA:-false}
       # For mysql/init/03-grants.sh: the account OpenVPN reads the pools with.
       SQL_OPENVPN_USER: ${SQL_OPENVPN_USER:-vpn_openvpn}
@@ -236,7 +248,7 @@ services:
     healthcheck:
       # MYSQL_PWD, not -p: a password on the command line is visible to
       # every process in the container (ps).
-      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -uroot --silent"]
+      test: [ "CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -uroot --silent" ]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -249,16 +261,16 @@ services:
     # compose exec mysql mysql ...") reach it. VPN clients are blocked from the whole
     # Docker network by the openvpn container's firewall.
 
-  # One-off tools, never started by "up": the server image plus easy-rsa,
-  # openssl and ping (Dockerfile target "tools"). Creates the PKI:
-  #   docker compose run --rm pki init-pki.sh
-  # tests/e2e.sh also uses this image for its test clients.
+    # One-off tools, never started by "up": the server image plus easy-rsa,
+    # openssl and ping (Dockerfile target "tools"). Creates the PKI:
+    #   docker compose run --rm pki init-pki.sh
+    # tests/e2e.sh also uses this image for its test clients.
   pki:
     build:
       context: ./openvpn
       target: tools
     image: local/openvpn-tools
-    profiles: ["tools"]
+    profiles: [ "tools" ]
     network_mode: none
     # Runs as root on root-owned files only (data/pki): no capability needed.
     cap_drop:

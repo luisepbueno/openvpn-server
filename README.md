@@ -14,9 +14,9 @@ OpenVPN 2.7 in Docker. Users log in with a RADIUS username and password, land in
 
 ## What it is
 
-A remote-access VPN server: one OpenVPN instance on one UDP port, IPv4 and IPv6. FreeRADIUS checks usernames and passwords against MySQL, and each user's group decides their subnet (pool) and routes. An upstream firewall (OPNsense in the examples) sees every client's real address and enforces the access policy.
+A remote-access VPN server: one OpenVPN instance, dual-stack (IPv4 and IPv6). FreeRADIUS checks usernames and passwords against MySQL, and each user's group decides their subnet (pool) and routes. An upstream firewall sees every client's real address and enforces the access policy.
 
-It runs as a Docker Compose stack on any Linux host with Docker. Who uses it: TODO: confirm the user audience (teams, sites).
+It gives corporate employees remote access to internal networks. It runs as a Docker Compose stack on any Linux host with Docker.
 
 ## Architecture
 
@@ -53,7 +53,7 @@ flowchart LR
 | `pki` | One-off tool container that creates the CA and server keys. Never started by `up`. |
 | `host/vpn-routes.sh` | systemd unit on the host: one return route per pool via `172.30.0.10` on `br-vpn`, optional policy routes to `UPLINK_GATEWAY` / `UPLINK_GATEWAY6`. |
 | `host/vpn-pool.sh` | Admin tool to list, add and remove pools. |
-| Upstream firewall | Routes the pools back to the host, filters per pool subnet, and does outbound NAT if clients need the internet. Not part of this repo. |
+| Upstream firewall | Routes the pools back to the host, filters per pool subnet, and does outbound NAT if clients need the internet. Not part of this project. |
 
 A login, from password to address:
 
@@ -84,7 +84,7 @@ All settings live in `.env` in the project directory (copy of [.env.example](.en
 |---|---|---|---|
 | `RADIUS_SECRET` | Yes | none | Shared secret between OpenVPN and the RADIUS server |
 | `SQL_PASSWORD` | Yes | none | Password of FreeRADIUS' database user |
-| `SQL_ROOT_PASSWORD` | Yes | none | Root password of the bundled MySQL; also the default account of `host/vpn-pool.sh`. TODO: confirm whether compose still requires it when the `mysql` profile is off |
+| `SQL_ROOT_PASSWORD` | Yes, with the bundled MySQL | none | Root password of the bundled MySQL; also the default account of `host/vpn-pool.sh`. Not needed with an external database |
 | `SQL_OPENVPN_PASSWORD` | Yes | none | Password of OpenVPN's database user (reads the pool tables, fills `vpn_ippool`) |
 | `VPN_PUBLIC_HOST` | Yes, for `make-profile.sh` | empty | DNS name or IP clients connect to, written into `client.ovpn` |
 | `VPN_PUBLIC_HOST6` | No | empty | Second `remote` in `client.ovpn`, e.g. the server's IPv6 address |
@@ -141,7 +141,7 @@ Requirements: a Linux host with Docker Engine and the Compose v2 plugin, `/dev/n
    cd /opt/vpn
    ```
 
-3. Create `.env`. Set `RADIUS_SECRET`, `SQL_PASSWORD`, `SQL_ROOT_PASSWORD` and `SQL_OPENVPN_PASSWORD` to separate values from `openssl rand -hex 32`, and set `VPN_PUBLIC_HOST`.
+3. Create `.env`. Set `RADIUS_SECRET`, `SQL_PASSWORD`, `SQL_OPENVPN_PASSWORD` and (bundled database) `SQL_ROOT_PASSWORD` to separate values from `openssl rand -hex 32`, and set `VPN_PUBLIC_HOST`.
 
    ```bash
    cp .env.example .env
@@ -247,6 +247,7 @@ Start with `docker compose logs openvpn`: refusals and configuration errors are 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `docker compose up` stops with `set RADIUS_SECRET in .env` (or another `set ... in .env`) | A required secret is missing | Set it in `.env` ([Configuration](#configuration)) |
+| `mysql` keeps restarting and logs `set SQL_ROOT_PASSWORD in .env` | The bundled database needs a root password | Set `SQL_ROOT_PASSWORD` in `.env`, or drop `mysql` from `COMPOSE_PROFILES` for an external database |
 | `openvpn` keeps restarting | Invalid pool tables (e.g. overlapping pools), a pool overlapping the Docker network or the RADIUS server, the database unreachable, or `RADIUS_TIMEOUT` x (`RADIUS_RETRIES` + 1) of 60 or more | Read the reason in `docker compose logs openvpn` and fix it ([Managing pools](docs/pools.md)) |
 | `Address already in use` from `docker compose run ... openvpn` | The service has a fixed IP, so a second container can't start | Use `docker compose exec openvpn ...` |
 | `client.ovpn` doesn't work, file has CRLF line endings | `exec` without `-T` | `docker compose exec -T openvpn make-profile.sh > client.ovpn` |
@@ -267,7 +268,7 @@ More: [Security and limitations](docs/security-and-limitations.md).
 
 ## Related tickets and links
 
-- Tickets: TODO: confirm the issue tracker or ticket references.
+- Tickets: no issue tracker yet.
 - Repository: `git@github.com:luisepbueno/openvpn-server.git`
 - Documentation:
   - [How it works](docs/architecture.md)

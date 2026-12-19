@@ -19,7 +19,7 @@ For a step-by-step host install and hardening guide, see [host-ubuntu-26.04.md](
 ## First start
 
 ```sh
-cp .env.example .env               # set RADIUS_SECRET, SQL_PASSWORD, SQL_ROOT_PASSWORD, SQL_OPENVPN_PASSWORD (openssl rand -hex 32),
+cp .env.example .env               # set RADIUS_SECRET, SQL_PASSWORD, SQL_OPENVPN_PASSWORD, SQL_ROOT_PASSWORD (bundled database; openssl rand -hex 32),
                                    # VPN_PUBLIC_HOST (and VPN_PUBLIC_HOST6); SQL_SAMPLE_DATA=true for testing
 docker compose build
 docker compose run --rm pki init-pki.sh   # once, before "up" (builds the tools image)
