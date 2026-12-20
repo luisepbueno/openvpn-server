@@ -1,0 +1,118 @@
+# The FreeRADIUS virtual server for the VPN. Mounted over the image's
+# /etc/freeradius/sites-available/default, which sites-enabled links to.
+#
+# Much slimmer than the stock site: users, groups and accounting come from
+# MySQL (freeradius/sql), passwords are PAP, and addresses are assigned from
+# vpn_ippool by the sqlippool instances (freeradius/sqlippool).
+#
+# Access-Request from the OpenVPN hooks:
+#   authorize    sql reads the password and the group's reply attributes
+#                (Framed-Pool, routes, Session-Timeout, Class); pap checks it
+#   post-auth    for a real connection (NAS-Port-Id present), the user must
+#                have a pool and get an IPv4 address from it, or the login is
+#                rejected; an IPv6 address is added for dual-stack pools
+# Accounting-Request: sql writes radacct; sqlippool renews (Start) or frees
+# (Stop) the connection's addresses.
+# If the database is down, sql fails and every login is rejected.
+
+server default {
+
+listen {
+	type = auth
+	ipaddr = *
+	port = 0
+	limit {
+		max_connections = 16
+		lifetime = 0
+		idle_timeout = 30
+	}
+}
+
+listen {
+	type = acct
+	ipaddr = *
+	port = 0
+}
+
+listen {
+	type = auth
+	ipv6addr = ::
+	port = 0
+	limit {
+		max_connections = 16
+		lifetime = 0
+		idle_timeout = 30
+	}
+}
+
+listen {
+	type = acct
+	ipv6addr = ::
+	port = 0
+}
+
+authorize {
+	filter_username
+	preprocess
+	sql
+	expiration
+	logintime
+	pap
+}
+
+authenticate {
+	Auth-Type PAP {
+		pap
+	}
+}
+
+preacct {
+	preprocess
+	acct_unique
+}
+
+accounting {
+	sql
+	sqlippool
+	sqlippool6
+	attr_filter.accounting_response
+}
+
+session {
+}
+
+post-auth {
+	# radtest.py sends no NAS-Port-Id: it only checks the credentials and
+	# the group, and leases nothing.
+	if (&NAS-Port-Id) {
+		if (!&reply:Framed-Pool) {
+			update reply {
+				&Reply-Message := "No address pool for this user"
+			}
+			reject
+		}
+		update control {
+			&Pool-Name := &reply:Framed-Pool
+		}
+		sqlippool
+		# Pool full (notfound), or no addresses for it in vpn_ippool (noop:
+		# a pool added after OpenVPN's last start).
+		if (!&reply:Framed-IP-Address) {
+			update reply {
+				&Reply-Message := "No free address in pool %{reply:Framed-Pool}"
+			}
+			reject
+		}
+		# IPv6 is optional: noop for IPv4-only pools.
+		sqlippool6
+	}
+
+	sql
+
+	Post-Auth-Type REJECT {
+		sql
+		attr_filter.access_reject
+	}
+}
+
+}

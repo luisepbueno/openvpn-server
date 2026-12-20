@@ -1,0 +1,300 @@
+services:
+  openvpn:
+    build:
+      context: ./openvpn
+      target: server
+    image: local/openvpn-radius
+    restart: unless-stopped
+    # tini as PID 1: it reaps the hooks' detached RADIUS workers (deferred
+    # auth, accounting), which OpenVPN, as PID 1, would leave as zombies.
+    init: true
+    # Hardening: if OpenVPN were ever exploited, the attacker would find a
+    # read-only filesystem, no setuid escalation and only these capabilities.
+    # OpenVPN drops to nobody after start-up; the root parts (entrypoint,
+    # tun-up.sh, docker compose exec) need:
+    #   NET_ADMIN       tun0, addresses, routes, nftables
+    #   SETUID, SETGID  OpenVPN's switch to nobody:nogroup
+    #   CHOWN           entrypoint hands /run/openvpn to nobody
+    #   DAC_OVERRIDE    root reads/writes nobody's 0700 /run/openvpn
+    #   KILL            tini (root) forwards docker stop to OpenVPN (nobody)
+    #   SETPCAP         OpenVPN keeps NET_ADMIN across the switch to nobody,
+    #                   which kernel DCO needs; without it OpenVPN logs
+    #                   "lacking CAP_SETPCAP ... Disabling data channel
+    #                   offload". It can only reshape capabilities the
+    #                   container already has (bounding set, no-new-privileges).
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+      - CHOWN
+      - DAC_OVERRIDE
+      - KILL
+      - SETPCAP
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      # IPv6 in the tunnel: the container routes IPv6 between tun0 and eth0.
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.all.forwarding: "1"
+    # Published on IPv4 and IPv6 (the network below has IPv6 enabled).
+    ports:
+      - "${VPN_PORT:-1194}:1194/udp"
+    environment:
+      RADIUS_SERVER: ${RADIUS_SERVER:-freeradius}
+      RADIUS_AUTH_PORT: ${RADIUS_AUTH_PORT:-1812}
+      RADIUS_ACCT_PORT: ${RADIUS_ACCT_PORT:-1813}
+      RADIUS_SECRET: ${RADIUS_SECRET:?set RADIUS_SECRET in .env}
+      NAS_IDENTIFIER: ${NAS_IDENTIFIER:-openvpn}
+      # Per RADIUS request: wait RADIUS_TIMEOUT s, resend RADIUS_RETRIES times.
+      # The worst case must stay below OpenVPN's 60 s hand-window, or the
+      # container refuses to start (vpnlib.settings_from_env).
+      RADIUS_TIMEOUT: ${RADIUS_TIMEOUT:-3}
+      RADIUS_RETRIES: ${RADIUS_RETRIES:-2}
+      RADIUS_MESSAGE_AUTHENTICATOR: ${RADIUS_MESSAGE_AUTHENTICATOR:-yes}
+      VPN_PUBLIC_HOST: ${VPN_PUBLIC_HOST:-}
+      VPN_PUBLIC_HOST6: ${VPN_PUBLIC_HOST6:-}
+      VPN_PORT: ${VPN_PORT:-1194}
+      # The pools (vpn_pools, ...) are read at startup by OpenVPN's own
+      # least-privilege account, which also fills vpn_ippool. Defaults point
+      # at the bundled mysql.
+      SQL_HOST: ${SQL_HOST:-mysql}
+      SQL_PORT: ${SQL_PORT:-3306}
+      SQL_DATABASE: ${SQL_DATABASE:-radius}
+      SQL_OPENVPN_USER: ${SQL_OPENVPN_USER:-vpn_openvpn}
+      SQL_OPENVPN_PASSWORD: ${SQL_OPENVPN_PASSWORD:?set SQL_OPENVPN_PASSWORD in .env}
+    # File mounts use create_host_path: false. Otherwise Docker silently creates
+    # an empty root-owned *directory* when the source file is missing.
+    volumes:
+      # Read-only: the server only reads its certificate and keys; the "pki"
+      # service below creates them.
+      - ./data/pki:/etc/openvpn/pki:ro
+      # Snapshot of the pool tables, written at startup; the host's
+      # vpn-routes.sh reads it from data/vpn/pools.json.
+      - ./data/vpn:/var/lib/vpn
+    networks:
+      vpnnet:
+        ipv4_address: 172.30.0.10
+        ipv6_address: fd00:172:30::10
+    # Each only when its bundled service is enabled (COMPOSE_PROFILES).
+    depends_on:
+      freeradius:
+        condition: service_started
+        required: false
+      mysql:
+        condition: service_healthy
+        required: false
+
+  # Bundled RADIUS server. Enabled by COMPOSE_PROFILES=...,freeradius in .env;
+  # leave the profile out to use an external server (RADIUS_SERVER, docs/database-and-radius.md).
+  # Pinned to an exact release, so every install runs the version tests/e2e.sh passed
+  # with. To move to a newer one, change the tag and re-run the e2e test.
+  freeradius:
+    image: freeradius/freeradius-server:3.2.11
+    profiles: [ "freeradius" ]
+    restart: unless-stopped
+    # Hardening: FreeRADIUS starts as root, reads its configuration (parts
+    # of it are freerad-owned, mode 0750) and switches to freerad (uid 101):
+    #   DAC_READ_SEARCH  root reads freerad's config (read-only, unlike
+    #                    DAC_OVERRIDE)
+    #   SETUID, SETGID   the switch to freerad
+    # Its ports are above 1024. Read-only root filesystem; it only writes its
+    # PID file and (in debug setups) logs, in memory.
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_READ_SEARCH
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/freeradius:uid=101,gid=101,mode=0755
+      - /var/log/freeradius:uid=101,gid=101,mode=0750
+    # RADIUS_DEBUG=true runs "-X": full per-request debug output, single-threaded.
+    command:
+      - sh
+      - -c
+      - |
+        BIN=$$(command -v freeradius || command -v radiusd)
+        case "$${RADIUS_DEBUG}" in
+          1|true|yes) echo "RADIUS_DEBUG enabled: running $$BIN -X"; exec "$$BIN" -X ;;
+          *) exec "$$BIN" -f -l stdout ;;
+        esac
+    environment:
+      RADIUS_SECRET: ${RADIUS_SECRET:?set RADIUS_SECRET in .env}
+      RADIUS_DEBUG: ${RADIUS_DEBUG:-false}
+      # Users, groups, address leases and accounting (freeradius/sql,
+      # freeradius/sqlippool). Defaults point at the
+      # bundled mysql service; set SQL_HOST etc. for an external server.
+      SQL_HOST: ${SQL_HOST:-mysql}
+      SQL_PORT: ${SQL_PORT:-3306}
+      SQL_DATABASE: ${SQL_DATABASE:-radius}
+      SQL_USER: ${SQL_USER:-radius}
+      SQL_PASSWORD: ${SQL_PASSWORD:?set SQL_PASSWORD in .env}
+    # FreeRADIUS reads these as user "freerad": the host files must be
+    # world-readable (mode 644).
+    volumes:
+      - type: bind
+        source: ./freeradius/clients.conf
+        target: /etc/freeradius/clients.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./freeradius/sql
+        target: /etc/freeradius/mods-enabled/sql
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./freeradius/sqlippool
+        target: /etc/freeradius/mods-enabled/sqlippool
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./freeradius/ippool-queries.conf
+        target: /etc/freeradius/mods-config/vpn-ippool-queries.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./freeradius/default
+        target: /etc/freeradius/sites-available/default
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      vpnnet:
+        ipv4_address: 172.30.0.20
+        ipv6_address: fd00:172:30::20
+    # Only when the bundled database is enabled (COMPOSE_PROFILES=mysql).
+    depends_on:
+      mysql:
+        condition: service_healthy
+        required: false
+    # No published ports: only reachable from the compose network.
+
+    # Bundled database for users, groups, pools and accounting. Enabled by
+    # COMPOSE_PROFILES=mysql in .env; leave the profile out to use an external
+    # server (SQL_HOST). mysql/init/ runs once, on an empty data/mysql.
+  mysql:
+    image: mysql:8.4
+    profiles: [ "mysql" ]
+    restart: unless-stopped
+    # Less to attack: no X Protocol listener (port 33060, unused here), and
+    # no file import/export (LOAD DATA INFILE / SELECT ... INTO OUTFILE).
+    command: [ "mysqld", "--mysqlx=OFF", "--secure-file-priv=NULL" ]
+    # SQL_ROOT_PASSWORD is optional in .env (an external database doesn't
+    # need it), so the bundled one checks for it itself before the image's
+    # entrypoint runs: its init scripts and healthcheck log in as root.
+    # "sh -c script docker-entrypoint.sh <command>": the command above
+    # becomes "$@".
+    entrypoint:
+      - sh
+      - -c
+      - |
+        [ -n "$$MYSQL_ROOT_PASSWORD" ] || { echo "mysql: set SQL_ROOT_PASSWORD in .env (required by the bundled database)" >&2; exit 1; }
+        exec docker-entrypoint.sh "$$@"
+      - docker-entrypoint.sh
+    # Hardening: the image's entrypoint runs as root, fixes the ownership of
+    # the data directory and switches to mysql (uid 999):
+    #   CHOWN           chown data/mysql to mysql (first start)
+    #   DAC_OVERRIDE    root walks the mysql-owned data directory
+    #   SETUID, SETGID  the switch to mysql (gosu)
+    # Read-only root filesystem; the socket, PID file and temp files are in
+    # memory, the data in data/mysql.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/mysqld:uid=999,gid=999,mode=0755
+    environment:
+      MYSQL_DATABASE: ${SQL_DATABASE:-radius}
+      MYSQL_USER: ${SQL_USER:-radius}
+      MYSQL_PASSWORD: ${SQL_PASSWORD:?set SQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${SQL_ROOT_PASSWORD:-}
+      SQL_SAMPLE_DATA: ${SQL_SAMPLE_DATA:-false}
+      # For mysql/init/03-grants.sh: the account OpenVPN reads the pools with.
+      SQL_OPENVPN_USER: ${SQL_OPENVPN_USER:-vpn_openvpn}
+      SQL_OPENVPN_PASSWORD: ${SQL_OPENVPN_PASSWORD:?set SQL_OPENVPN_PASSWORD in .env}
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+      - type: bind
+        source: ./mysql/init
+        target: /docker-entrypoint-initdb.d
+        read_only: true
+        bind:
+          create_host_path: false
+    # Healthy once the real server answers on TCP (the temporary server that
+    # runs mysql/init/ during the first start listens on the socket only).
+    healthcheck:
+      # MYSQL_PWD, not -p: a password on the command line is visible to
+      # every process in the container (ps).
+      test: [ "CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -uroot --silent" ]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    networks:
+      vpnnet:
+        ipv4_address: 172.30.0.30
+        ipv6_address: fd00:172:30::30
+    # No published ports: only FreeRADIUS, OpenVPN (and admins via "docker
+    # compose exec mysql mysql ...") reach it. VPN clients are blocked from the whole
+    # Docker network by the openvpn container's firewall.
+
+    # One-off tools, never started by "up": the server image plus easy-rsa,
+    # openssl and ping (Dockerfile target "tools"). Creates the PKI:
+    #   docker compose run --rm pki init-pki.sh
+    # tests/e2e.sh also uses this image for its test clients.
+  pki:
+    build:
+      context: ./openvpn
+      target: tools
+    image: local/openvpn-tools
+    profiles: [ "tools" ]
+    network_mode: none
+    # Runs as root on root-owned files only (data/pki): no capability needed.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./data/pki:/etc/openvpn/pki
+
+networks:
+  vpnnet:
+    # Fixed bridge name, so the host's return route for the VPN clients
+    # (host/vpn-routes.sh) can name the interface.
+    driver_opts:
+      com.docker.network.bridge.name: br-vpn
+    # Dual-stack: IPv6 clients reach the published port, and the host routes
+    # the VPN's IPv6 prefix to fd00:172:30::10 (a ULA, internal only).
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+        - subnet: fd00:172:30::/64

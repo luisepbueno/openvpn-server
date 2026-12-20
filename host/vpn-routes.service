@@ -1,0 +1,23 @@
+# Host routes for the OpenVPN container (routed mode, no NAT; IPv4 and IPv6).
+# Install:
+#   install -m 644 /opt/vpn/host/vpn-routes.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now vpn-routes
+# Adjust the paths below if the project is not in /opt/vpn.
+
+[Unit]
+Description=Host routes for the OpenVPN container
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+# Docker recreates its bridges when it restarts, which deletes our routes:
+# restart together with it.
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /opt/vpn/host/vpn-routes.sh up
+ExecStop=/bin/sh /opt/vpn/host/vpn-routes.sh down
+
+[Install]
+WantedBy=multi-user.target docker.service

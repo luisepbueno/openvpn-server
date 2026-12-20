@@ -1,0 +1,76 @@
+# FreeRADIUS SQL module: users, groups, pools, routes and accounting in MySQL.
+# Mounted as /etc/freeradius/mods-enabled/sql. The site (freeradius/default)
+# calls it in authorize, accounting and post-auth; the sqlippool instances
+# (freeradius/sqlippool) use its connections for vpn_ippool.
+#
+# What the VPN reads (see mysql/init/02-vpn.sql for the model):
+#   radcheck       password per user
+#   radusergroup   the user's group (one per user)
+#   radgroupreply  the group's Framed-Pool, Framed-Route, Framed-IPv6-Route,
+#                  Session-Timeout, Class
+# Accounting goes to radacct; logins to radpostauth (password blanked by a
+# trigger in the database). Address leases are in vpn_ippool.
+#
+# Connection settings come from the container environment (docker-compose.yml,
+# .env): SQL_HOST, SQL_PORT, SQL_USER, SQL_PASSWORD, SQL_DATABASE.
+# If the database is down, authorization fails and logins are rejected.
+
+sql {
+	dialect = "mysql"
+	driver = "rlm_sql_${dialect}"
+
+	mysql {
+		# For an external server over an untrusted network, require TLS and
+		# verify the server certificate (mount the CA into the container):
+		# tls {
+		#	ca_file = "/etc/freeradius/certs/mysql-ca.pem"
+		#	tls_required = yes
+		#	tls_check_cert = yes
+		#	tls_check_cert_cn = yes
+		# }
+		warnings = auto
+	}
+
+	server = "$ENV{SQL_HOST}"
+	port = $ENV{SQL_PORT}
+	login = "$ENV{SQL_USER}"
+	password = "$ENV{SQL_PASSWORD}"
+	radius_db = "$ENV{SQL_DATABASE}"
+
+	acct_table1 = "radacct"
+	acct_table2 = "radacct"
+	postauth_table = "radpostauth"
+	authcheck_table = "radcheck"
+	groupcheck_table = "radgroupcheck"
+	authreply_table = "radreply"
+	groupreply_table = "radgroupreply"
+	usergroup_table = "radusergroup"
+
+	# Group replies are what carry the pool and the routes.
+	read_groups = yes
+	# RADIUS clients stay in clients.conf (client_table is still required
+	# by queries.conf).
+	read_clients = no
+	client_table = "nas"
+
+	# Close sessions left open when the NAS restarts (Accounting-On/Off).
+	delete_stale_sessions = yes
+
+	pool {
+		# start = 0: FreeRADIUS starts even while the database is still
+		# starting (or briefly unreachable) and connects on first use.
+		start = 0
+		min = 1
+		max = ${thread[pool].max_servers}
+		spare = ${thread[pool].max_spare_servers}
+		uses = 0
+		retry_delay = 5
+		lifetime = 0
+		idle_timeout = 60
+		max_retries = 5
+	}
+
+	group_attribute = "SQL-Group"
+
+	$INCLUDE ${modconfdir}/${.:name}/main/${dialect}/queries.conf
+}
